@@ -1,377 +1,1027 @@
+import html
+import io
+import json
 import os
 import re
-import json
-import html
-import textwrap
-import calendar
 import subprocess
-import feedparser
-import requests
-from io import BytesIO
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from PIL import Image, ImageDraw, ImageFont
-from pydub import AudioSegment
+
+import requests
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+from pydub import AudioSegment
 
-# 환경변수
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
-ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB")
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-YOUTUBE_CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
-YOUTUBE_CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
-YOUTUBE_REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
+# ============================================================
+# 1. 환경 변수 및 기본 설정
+# ============================================================
+KST = timezone(timedelta(hours=9))
+TODAY_STR = datetime.now(KST).strftime("%Y년 %m월 %d일")
+DATE_TAG = datetime.now(KST).strftime("%Y-%m-%d")
+
+OUTPUT_DIR = "output"
+ASSETS_DIR = "assets"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+PRIMARY_TEXT_MODEL = "gemini-3.5-flash-lite"
+IMAGEN_MODEL = "imagen-3.0-generate-002"
+ELEVENLABS_MODEL = "eleven_flash_v2_5"
+
+BG_FALLBACK_RGB = (18, 24, 38)
+VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
+CATEGORIES = ["정치", "경제", "국제", "IT", "사회", "연예"]
+
+YOUTUBE_UPLOAD_SCOPE = ["https://www.googleapis.com/auth/youtube.upload"]
+RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
+
+
+def get_env(name: str, required: bool = True) -> str:
+    val = os.environ.get(name, "").strip()
+    if required and not val:
+        raise RuntimeError(f"필수 환경 변수가 비어 있습니다: {name}")
+    return val
+
+
+GEMINI_API_KEY = get_env("GEMINI_API_KEY")
+ELEVENLABS_API_KEY = get_env("ELEVENLABS_API_KEY")
+ELEVENLABS_VOICE_ID = get_env("ELEVENLABS_VOICE_ID")
+TELEGRAM_BOT_TOKEN = get_env("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = get_env("TELEGRAM_CHAT_ID")
+YOUTUBE_CLIENT_ID = get_env("YOUTUBE_CLIENT_ID")
+YOUTUBE_CLIENT_SECRET = get_env("YOUTUBE_CLIENT_SECRET")
+YOUTUBE_REFRESH_TOKEN = get_env("YOUTUBE_REFRESH_TOKEN")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-RSS_FEEDS = {
-    "정치": ["https://www.yna.co.kr/rss/politics.xml"],
-    "경제": ["https://www.yna.co.kr/rss/economy.xml"],
-    "국제": ["https://www.yna.co.kr/rss/international.xml"],
-    "IT/과학": ["https://www.yna.co.kr/rss/industry.xml"],
-    "사회": ["https://www.yna.co.kr/rss/society.xml"],
-    "연예": [
-        "https://www.yna.co.kr/rss/entertainment.xml",
-        "https://www.yna.co.kr/rss/culture.xml",
-    ],
-}
 
-FONT_BOLD = "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"
-
-
-def clean_html(raw_text):
-    if not raw_text:
-        return ""
-    text = html.unescape(raw_text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def is_recent_entry(entry, hours=30):
-    parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
-    if not parsed_time:
-        return True
-    entry_dt = datetime.fromtimestamp(calendar.timegm(parsed_time), tz=timezone.utc)
-    return entry_dt >= datetime.now(timezone.utc) - timedelta(hours=hours)
+# ============================================================
+# 2. 폰트 / 유틸리티
+# ============================================================
+def load_korean_font(size: int):
+    candidates = [
+        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumSquareB.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumBarunGothicBold.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "C:/Windows/Fonts/malgunbd.ttf",
+        "C:/Windows/Fonts/malgun.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    print("[경고] 한글 폰트를 찾지 못해 기본 폰트를 사용합니다.")
+    return ImageFont.load_default()
 
 
-def fetch_yesterday_news(max_per_category=12):
-    collected = []
-    for category, urls in RSS_FEEDS.items():
-        items, seen = [], set()
-        for url in urls:
-            feed = feedparser.parse(url)
-            for entry in feed.entries:
-                if len(items) >= max_per_category:
-                    break
-                if not is_recent_entry(entry, hours=30):
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> list[str]:
+    clean = " ".join(str(text).split())
+    if not clean:
+        return []
+    words = clean.split(" ")
+    lines = []
+    cur = ""
+
+    for word in words:
+        test = word if not cur else f"{cur} {word}"
+        width = draw.textbbox((0, 0), test, font=font)[2]
+        if width <= max_width:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            # 단어 하나가 폭보다 긴 경우 글자 단위 분할
+            if draw.textbbox((0, 0), word, font=font)[2] > max_width:
+                piece = ""
+                for ch in word:
+                    ch_test = piece + ch
+                    if draw.textbbox((0, 0), ch_test, font=font)[2] <= max_width:
+                        piece = ch_test
+                    else:
+                        if piece:
+                            lines.append(piece)
+                        piece = ch
+                cur = piece
+            else:
+                cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def extract_json(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return json.loads(text[start : end + 1])
+        raise
+
+
+def sanitize_youtube_title(title: str, suffix: str = "") -> str:
+    clean = re.sub(r"[<>]", "", str(title or "")).strip()
+    if not clean:
+        clean = f"{TODAY_STR} 오늘의 핵심 뉴스 만담"
+    if suffix and suffix.lower() not in clean.lower():
+        max_len = 100 - len(suffix) - 1
+        clean = f"{clean[:max_len].strip()} {suffix}"
+    return clean[:100].strip()
+
+
+def sanitize_youtube_description(text: str) -> str:
+    clean = re.sub(r"[<>]", "", str(text or "")).strip()
+    return clean[:4800]
+
+
+def sanitize_youtube_tags(tags) -> list[str]:
+    result = []
+    total_len = 0
+    if not isinstance(tags, list):
+        return result
+    for tag in tags:
+        t = re.sub(r"[<>#]", "", str(tag or "")).strip()
+        if not t or t in result:
+            continue
+        if len(result) >= 15 or total_len + len(t) > 380:
+            break
+        result.append(t)
+        total_len += len(t)
+    return result
+
+
+# ============================================================
+# 3. 6대 분야 뉴스 수집 (Google News RSS)
+# ============================================================
+def fetch_category_news(category: str, max_items: int = 5) -> list[dict]:
+    query_map = {
+        "정치": "한국 정치 국회 정부 when:1d",
+        "경제": "한국 경제 증시 금리 물가 when:1d",
+        "국제": "국제 뉴스 미국 중국 글로벌 when:1d",
+        "IT": "IT 인공지능 AI 반도체 테크 when:1d",
+        "사회": "한국 사회 사건 사고 이슈 when:1d",
+        "연예": "연예 방송 영화 K팝 이슈 when:1d",
+    }
+    query = query_map.get(category, f"{category} 뉴스 when:1d")
+    encoded = urllib.parse.quote(query)
+    url = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){encoded}&hl=ko&gl=KR&ceid=KR:ko"
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    items = []
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        for item in root.findall("./channel/item")[:max_items]:
+            title = (item.findtext("title") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            source_el = item.find("source")
+            source = (source_el.text or "").strip() if source_el is not None else ""
+            if title:
+                items.append(
+                    {
+                        "title": title,
+                        "source": source,
+                        "pub_date": pub_date,
+                    }
+                )
+    except Exception as e:
+        print(f"[경고] '{category}' 뉴스 수집 실패: {e}")
+    return items
+
+
+def collect_all_news() -> dict:
+    news_data = {}
+    for cat in CATEGORIES:
+        news_data[cat] = fetch_category_news(cat, max_items=5)
+        print(f"[뉴스 수집] {cat}: {len(news_data[cat])}건")
+    return news_data
+
+
+# ============================================================
+# 4. Gemini 503 자동 폴백 호출
+# ============================================================
+def get_candidate_text_models(primary_model: str, max_models: int = 5) -> list[str]:
+    primary = primary_model.removeprefix("models/")
+    candidates = [primary]
+
+    try:
+        excluded = (
+            "embedding", "embed", "tts", "audio", "live",
+            "image", "imagen", "veo", "robotics", "computer-use",
+            "aqa", "transcribe", "customtools", "thinking",
+        )
+        flash_models = []
+        other_models = []
+        for m in client.models.list():
+            name = getattr(m, "name", "").removeprefix("models/")
+            actions = (
+                getattr(m, "supported_actions", None)
+                or getattr(m, "supported_generation_methods", None)
+                or []
+            )
+            if "generateContent" not in actions:
+                continue
+            low = name.lower()
+            if not low.startswith("gemini-") or any(x in low for x in excluded):
+                continue
+            if name == primary or name in flash_models or name in other_models:
+                continue
+            if "flash" in low:
+                flash_models.append(name)
+            else:
+                other_models.append(name)
+
+        # 정식 버전을 preview/exp보다 우선 배치
+        flash_models.sort(
+            key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
+            reverse=True,
+        )
+        other_models.sort(
+            key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
+            reverse=True,
+        )
+        candidates.extend(flash_models + other_models)
+    except Exception as list_err:
+        print(f"[경고] 대체 모델 목록 조회 실패: {list_err}")
+
+    return candidates[:max_models]
+
+
+def generate_content_with_fallback(
+    model: str,
+    contents: str,
+    config=None,
+    rounds: int = 2,
+    round_delay: int = 10,
+    max_models: int = 5,
+):
+    candidates = get_candidate_text_models(model, max_models=max_models)
+    print(f"[안내] 시도할 모델 순서: {candidates}")
+
+    dead_models = set()
+    last_err = None
+
+    for r in range(rounds):
+        for model_name in candidates:
+            if model_name in dead_models:
+                continue
+            try:
+                kwargs = {"model": model_name, "contents": contents}
+                if config is not None:
+                    kwargs["config"] = config
+                res = client.models.generate_content(**kwargs)
+                if model_name != model.removeprefix("models/"):
+                    print(f"[안내] 대체 모델 사용 성공: {model_name}")
+                return res
+            except errors.APIError as e:
+                code = getattr(e, "code", None)
+                print(f"[경고] {model_name} 실패 (code={code}): {e}")
+                last_err = e
+
+                if code in (401, 403):
+                    raise
+                if code == 404:
+                    dead_models.add(model_name)
                     continue
-                title = clean_html(entry.get("title", ""))
-                summary = clean_html(entry.get("summary", ""))[:600]
-                if title and title not in seen:
-                    seen.add(title)
-                    items.append(f"- {title}\n  내용: {summary}")
-            if len(items) >= max_per_category:
-                break
-        if items:
-            collected.append(f"\n### [{category}]")
-            collected.extend(items)
-    return "\n".join(collected)
+                # 일부 모델이 response_mime_type(JSON 강제)을 미지원해 400이 나는 경우 일반 호출로 1회 재시도
+                if code == 400 and config is not None:
+                    try:
+                        res = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                        )
+                        print(f"[안내] JSON 옵션 제거 후 성공: {model_name}")
+                        return res
+                    except Exception as inner_err:
+                        last_err = inner_err
+                        dead_models.add(model_name)
+                        continue
+                time.sleep(2)
+        if r < rounds - 1:
+            wait = round_delay * (r + 1)
+            print(f"[안내] 모든 후보 모델 실패, {wait}초 후 재시도합니다...")
+            time.sleep(wait)
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("사용 가능한 Gemini 모델을 찾지 못했습니다.")
 
 
-def generate_story_package(news_text):
-    today_str = datetime.now(timezone(timedelta(hours=9))).strftime("%Y년 %m월 %d일")
-    prompt = f"""
-너는 {today_str} 아침, 어제 하루 대한민국과 전 세계에서 벌어진 일들을 한 편의 10분짜리 대서사극(롱폼)과 45초짜리 강렬한 미끼 영상(쇼츠)으로 들려주는 '만담꾼 스토리텔러'야.
+# ============================================================
+# 5. 대본 패키지 생성 (롱폼 6장면 + 쇼츠 1장면)
+# ============================================================
+def generate_story_package(news_data: dict) -> dict:
+    news_text_parts = []
+    for cat in CATEGORIES:
+        rows = news_data.get(cat, [])
+        if rows:
+            lines = "\n".join(f"  - {r['title']} ({r['source']})" for r in rows)
+        else:
+            lines = "  - 수집된 헤드라인 없음 (오늘 기준 해당 분야 핵심 흐름 중심으로 구성)"
+        news_text_parts.append(f"[{cat}]\n{lines}")
+    news_summary = "\n\n".join(news_text_parts)
 
-[롱폼 미션]
-1. 정치, 경제, 국제, IT/과학, 사회, 연예 중 핵심 사건 4~5건(정치·경제·연예 각 1건 이상 필수)을 하나의 거대한 테마로 엮어라.
-2. 전체 이야기를 정확히 **6개의 장면(scenes)**으로 나누어라.
-   - 장면1: 오프닝 & 오늘의 테마 (emotion: surprised)
-   - 장면2: 정치·국제 - 겉뜻 vs 속뜻, 여야 균형 풍자 (emotion: angry)
-   - 장면3: 경제·사회 - 지갑과 현실, 구체적 수치 (emotion: sad)
-   - 장면4: 분위기 전환 & IT/신기한 소식 (emotion: neutral)
-   - 장면5: 화제의 연예 뉴스 - 대중 심리와 유쾌한 비유 (emotion: happy)
-   - 장면6: 대서사 클로징 & 댓글 유도 질문 (emotion: neutral)
-3. 각 장면의 `narration`은 공백 포함 800~950자(전체 약 5,000~5,500자)로, TTS가 읽을 순수 한국어 대사만 넣어라.
-4. 각 장면의 `image_prompt`는 영문 2D 한국 웹툰/애니 배경 프롬프트로 작성해라. ("no text, no letters")
+    prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 구수하고 재치 있게 풀어주는 유튜브 스토리텔링 채널의 '만담꾼' 작가입니다.
+아래 6대 분야 뉴스를 바탕으로 10분 내외 롱폼 대본(6개 장면)과 45초 내외 쇼츠 대본(1개 장면)을 JSON으로 작성하세요.
 
-[쇼츠(Shorts) 미션 - 롱폼 유입용]
-1. 어제 뉴스 중 가장 충격적이거나 어이없는 핵심 사건 1건을 골라 40~45초 분량(공백 포함 300~380자)의 빠른 호흡 대본(`narration`)을 써라.
-2. 마지막 문장은 반드시 **"과연 이 사건의 진짜 속뜻과 결말은? 10분 풀스토리는 아래 재생 버튼을 눌러 바로 확인하세요!"**로 끝내라.
+[오늘 수집된 뉴스]
+{news_summary}
 
-반드시 아래 JSON 형식으로만 응답해라:
+[작성 원칙]
+1. 말투: 표준어 기반의 친근한 구어체('만담꾼'이 옆에서 이야기 들려주는 느낌). 무대 지시문, 괄호 지문, 마크다운 기호(*, #) 없이 순수 낭독 대사만 작성하세요.
+2. 정치 분야는 특정 진영에 치우치지 않고 양쪽 입장과 쟁점을 균형 있게 풀어내세요.
+3. 확인되지 않은 구체적 수치나 사건을 지어내지 말고, 수집된 헤드라인에서 확인 가능한 내용 중심으로 자연스럽게 해설하세요.
+4. 분량:
+   - long_scenes 6개 합계: 공백 포함 약 5,000~5,500자 (장면당 약 830~920자).
+   - shorts narration: 공백 포함 약 300~380자 (가장 자극적·흥미로운 이슈 1개를 뽑아 풀버전 시청을 유도).
+5. emotion 값은 반드시 다음 5개 중 하나만 사용하세요: neutral, happy, angry, sad, surprised
+6. image_prompt는 영어로 작성하며, 2D Korean webtoon / anime background illustration 스타일, no text, no watermark, no main character on the bottom-right corner 조건을 포함하세요.
+
+[반드시 아래 JSON 스키마로만 응답]
 {{
-  "title": "롱폼 클릭률 높은 유튜브 제목 (50자 이내)",
-  "thumbnail_line1": "썸네일 첫째 줄 (10자 이내)",
-  "thumbnail_line2": "썸네일 둘째 줄 (10자 이내)",
-  "description": "롱폼 설명란 3줄 요약 + 해시태그 8개",
-  "tags": ["뉴스스토리텔링", "만담뉴스", "아침뉴스", "시사", "경제", "연예"],
-  "scenes": [
+  "title": "클릭을 유도하는 롱폼 유튜브 제목 (55자 이내)",
+  "description": "유튜브 설명글 (요약 + 해시태그 포함)",
+  "tags": ["뉴스", "오늘의뉴스", "이슈정리", "만담뉴스"],
+  "thumbnail_text": "썸네일용 짧은 임팩트 문구 (20자 이내)",
+  "long_scenes": [
     {{
-      "scene_title": "짧은 소제목 (15자 이내)",
-      "emotion": "surprised",
-      "image_prompt": "영문 2D 애니 배경 프롬프트, no text",
-      "narration": "TTS가 읽을 순수 한국어 대사"
+      "category": "정치",
+      "subtitle": "화면 상단 배너용 짧은 장면 소제목 (22자 이내)",
+      "emotion": "neutral",
+      "narration": "해당 장면의 낭독 대사",
+      "image_prompt": "English 2D Korean webtoon background prompt, 16:9 widescreen, no text, no characters"
     }}
   ],
   "shorts": {{
-    "title": "쇼츠 강렬한 제목 #Shorts (45자 이내)",
-    "hook_text": "쇼츠 화면 상단 굵은 자막 (18자 이내)",
-    "emotion": "angry",
-    "image_prompt": "쇼츠용 세로 2D 애니 배경 프롬프트, no text",
-    "narration": "45초 쇼츠 대본 (마지막에 아래 재생 버튼 클릭 유도 포함)"
+    "title": "쇼츠 제목 (45자 이내)",
+    "description": "쇼츠 설명글 (풀버전 안내 포함)",
+    "hook_text": "쇼츠 상단 노란 후킹 문구 (22자 이내)",
+    "emotion": "surprised",
+    "narration": "쇼츠 낭독 대사",
+    "image_prompt": "English 2D Korean webtoon background prompt, 9:16 vertical, no text, no characters"
   }}
 }}
 
-[수집된 전날 뉴스]
-{news_text}
-"""
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
+long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 순서)여야 합니다."""
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0.7,
     )
-    return json.loads(response.text)
+    response = generate_content_with_fallback(
+        model=PRIMARY_TEXT_MODEL,
+        contents=prompt,
+        config=config,
+    )
+    raw_text = getattr(response, "text", "") or ""
+    pkg = extract_json(raw_text)
 
+    # 기본값 보정 및 감정 값 정규화
+    long_scenes = pkg.get("long_scenes") or []
+    if not long_scenes:
+        raise RuntimeError("Gemini 응답에 long_scenes가 비어 있습니다.")
 
-def generate_elevenlabs_audio(text, out_path):
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-    headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
-    payload = {
-        "text": re.sub(r"[*#`>_]", "", text),
-        "model_id": "eleven_flash_v2_5",
-        "voice_settings": {"stability": 0.45, "similarity_boost": 0.75, "style": 0.35},
+    normalized_scenes = []
+    for idx, sc in enumerate(long_scenes[:6]):
+        cat = str(sc.get("category") or (CATEGORIES[idx] if idx < len(CATEGORIES) else "이슈")).strip()
+        emotion = str(sc.get("emotion") or "neutral").strip().lower()
+        if emotion not in VALID_EMOTIONS:
+            emotion = "neutral"
+        narration = re.sub(r"[*_#`]+", "", str(sc.get("narration") or "")).strip()
+        if not narration:
+            continue
+        normalized_scenes.append(
+            {
+                "category": cat,
+                "subtitle": str(sc.get("subtitle") or f"{cat} 주요 소식").strip(),
+                "emotion": emotion,
+                "narration": narration,
+                "image_prompt": str(
+                    sc.get("image_prompt")
+                    or "2D Korean webtoon style modern news studio background, dramatic soft lighting, no text, no characters"
+                ).strip(),
+            }
+        )
+
+    if not normalized_scenes:
+        raise RuntimeError("유효한 long_scenes 낭독 대사가 없습니다.")
+
+    shorts = pkg.get("shorts") or {}
+    sh_emotion = str(shorts.get("emotion") or "surprised").strip().lower()
+    if sh_emotion not in VALID_EMOTIONS:
+        sh_emotion = "surprised"
+    sh_narration = re.sub(r"[*_#`]+", "", str(shorts.get("narration") or "")).strip()
+    if not sh_narration:
+        sh_narration = normalized_scenes[0]["narration"][:350]
+
+    return {
+        "title": str(pkg.get("title") or f"{TODAY_STR} 오늘의 핵심 뉴스 만담").strip(),
+        "description": str(pkg.get("description") or f"{TODAY_STR} 주요 6대 분야 뉴스 정리").strip(),
+        "tags": pkg.get("tags") or ["오늘의뉴스", "뉴스정리", "만담뉴스"],
+        "thumbnail_text": str(pkg.get("thumbnail_text") or "오늘의 핵심 뉴스 총정리").strip(),
+        "long_scenes": normalized_scenes,
+        "shorts": {
+            "title": str(shorts.get("title") or f"{TODAY_STR} 핵심 뉴스 한눈에").strip(),
+            "description": str(shorts.get("description") or "전체 내용은 10분 풀버전에서 확인하세요.").strip(),
+            "hook_text": str(shorts.get("hook_text") or "오늘 진짜 난리 난 소식!").strip(),
+            "emotion": sh_emotion,
+            "narration": sh_narration,
+            "image_prompt": str(
+                shorts.get("image_prompt")
+                or "2D Korean webtoon vertical background, dramatic urban skyline at night, no text, no characters"
+            ).strip(),
+        },
     }
-    res = requests.post(url, headers=headers, json=payload, timeout=120)
-    res.raise_for_status()
-    with open(out_path, "wb") as f:
-        f.write(res.content)
 
 
-def load_character(emotion, mouth_state, max_size):
-    path = f"assets/char_{emotion}_{mouth_state}.png"
-    if not os.path.exists(path):
-        path = f"assets/char_neutral_{mouth_state}.png"
-    if not os.path.exists(path):
-        return None
-    char_img = Image.open(path).convert("RGBA")
-    char_img.thumbnail((max_size, max_size))
-    return char_img
-
-
-def generate_bg_image(prompt, aspect_ratio, size):
+# ============================================================
+# 6. 배경 이미지 생성 (실패 시 단색 남색 폴백)
+# ============================================================
+def generate_bg_image(prompt: str, width: int, height: int, aspect_ratio: str) -> Image.Image:
+    full_prompt = (
+        f"{prompt}, 2D Korean webtoon anime background illustration, clean atmospheric lighting, "
+        "no text, no letters, no watermark, no logos"
+    )
     try:
         res = client.models.generate_images(
-            model="imagen-3.0-generate-002",
-            prompt=f"{prompt}, 2D Korean webtoon anime style, cinematic lighting, no text, no watermark",
-            config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio=aspect_ratio),
+            model=IMAGEN_MODEL,
+            prompt=full_prompt,
+            config=types.GenerateImagesConfig(
+                number_of_images=1,
+                aspect_ratio=aspect_ratio,
+            ),
         )
-        img = Image.open(BytesIO(res.generated_images[0].image.image_bytes)).convert("RGBA")
-        return img.resize(size)
+        img_bytes = res.generated_images[0].image.image_bytes
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        return ImageOps.fit(img, (width, height), method=RESAMPLE)
     except Exception as e:
         print(f"배경 이미지 대체 처리: {e}")
-        return Image.new("RGBA", size, (18, 24, 38, 255))
+        return Image.new("RGB", (width, height), BG_FALLBACK_RGB)
 
 
-def build_longform_frames(scene, prefix):
-    base = generate_bg_image(scene["image_prompt"], "16:9", (1920, 1080))
-    overlay = Image.new("RGBA", (1920, 1080), (0, 0, 0, 0))
+# ============================================================
+# 7. ElevenLabs TTS 생성
+# ============================================================
+def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
+    url = f"[https://api.elevenlabs.io/v1/text-to-speech/](https://api.elevenlabs.io/v1/text-to-speech/){ELEVENLABS_VOICE_ID}"
+    params = {"output_format": "mp3_44100_128"}
+    headers = {
+        "xi-api-key": ELEVENLABS_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg",
+    }
+    payload = {
+        "text": text,
+        "model_id": ELEVENLABS_MODEL,
+        "voice_settings": {
+            "stability": 0.45,
+            "similarity_boost": 0.75,
+            "style": 0.35,
+            "use_speaker_boost": True,
+        },
+    }
+
+    last_err = None
+    for attempt in range(retries):
+        try:
+            resp = requests.post(url, params=params, headers=headers, json=payload, timeout=120)
+            if resp.status_code == 200 and resp.content:
+                with open(out_mp3, "wb") as f:
+                    f.write(resp.content)
+                return out_mp3
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(f"ElevenLabs HTTP {resp.status_code}: {resp.text[:300]}")
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"ElevenLabs HTTP {resp.status_code}: {resp.text[:300]}")
+        except requests.RequestException as e:
+            last_err = e
+            time.sleep(5 * (attempt + 1))
+    raise last_err
+
+
+# ============================================================
+# 8. 캐릭터 PNG 탐색 및 프레임 합성
+# ============================================================
+def resolve_character_pair(emotion: str) -> tuple[str, str]:
+    target = emotion if emotion in VALID_EMOTIONS else "neutral"
+    direct_closed = os.path.join(ASSETS_DIR, f"{target}_closed.png")
+    direct_open = os.path.join(ASSETS_DIR, f"{target}_open.png")
+    if os.path.exists(direct_closed) and os.path.exists(direct_open):
+        return direct_closed, direct_open
+
+    if os.path.isdir(ASSETS_DIR):
+        files = {f.lower(): os.path.join(ASSETS_DIR, f) for f in os.listdir(ASSETS_DIR) if f.lower().endswith(".png")}
+        for emo in (target, "neutral"):
+            c_match = next((p for k, p in files.items() if emo in k and "closed" in k), None)
+            o_match = next((p for k, p in files.items() if emo in k and "open" in k), None)
+            if c_match and o_match:
+                return c_match, o_match
+        # 최후의 수단: 폴더 내 첫 closed/open 조합
+        c_any = next((p for k, p in files.items() if "closed" in k), None)
+        o_any = next((p for k, p in files.items() if "open" in k), None)
+        if c_any and o_any:
+            print(f"[경고] '{target}' 캐릭터 이미지를 찾지 못해 대체 파일을 사용합니다.")
+            return c_any, o_any
+
+    raise FileNotFoundError(
+        f"'{ASSETS_DIR}/' 폴더에서 '{target}_closed.png' / '{target}_open.png' 파일을 찾지 못했습니다."
+    )
+
+
+def compose_scene_frames(
+    bg_img: Image.Image,
+    closed_png: str,
+    open_png: str,
+    out_closed: str,
+    out_open: str,
+    mode: str,
+    label_text: str,
+    category: str = "",
+):
+    w, h = bg_img.size
+    base = bg_img.convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    draw.rectangle([(0, 0), (1920, 110)], fill=(15, 20, 32, 195))
-    font_hdr = ImageFont.truetype(FONT_BOLD, 44)
-    draw.text((60, 30), f"🎬 {scene['scene_title']}", font=font_hdr, fill=(255, 225, 70, 255))
+
+    if mode == "long":
+        bar_h = 110
+        draw.rectangle([(0, 0), (w, bar_h)], fill=(0, 0, 0, 178))
+        draw.rectangle([(0, bar_h - 4), (w, bar_h)], fill=(255, 214, 10, 220))
+        prefix = f"[{category}] " if category else ""
+        header = f"▶ {prefix}{label_text}"
+        font = load_korean_font(44)
+        lines = wrap_text(draw, header, font, w - 120)
+        if len(lines) > 1:
+            font = load_korean_font(34)
+            lines = wrap_text(draw, header, font, w - 120)
+        text_to_draw = lines[0] if lines else header
+        bbox = draw.textbbox((0, 0), text_to_draw, font=font)
+        ty = (bar_h - (bbox[3] - bbox[1])) // 2 - 4
+        draw.text(
+            (56, ty),
+            text_to_draw,
+            font=font,
+            fill=(255, 224, 51, 255),
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 255),
+        )
+        max_char_size = 560
+    else:
+        top_h = 310
+        bot_h = 170
+        draw.rectangle([(0, 0), (w, top_h)], fill=(0, 0, 0, 205))
+        hook_font = load_korean_font(62)
+        hook_lines = wrap_text(draw, label_text, hook_font, w - 100)[:3]
+        line_heights = [draw.textbbox((0, 0), ln, font=hook_font)[3] - draw.textbbox((0, 0), ln, font=hook_font)[1] for ln in hook_lines]
+        total_th = sum(line_heights) + max(len(hook_lines) - 1, 0) * 18
+        cy = (top_h - total_th) // 2
+        for ln, lh in zip(hook_lines, line_heights):
+            lw = draw.textbbox((0, 0), ln, font=hook_font)[2]
+            draw.text(
+                ((w - lw) // 2, cy),
+                ln,
+                font=hook_font,
+                fill=(255, 224, 51, 255),
+                stroke_width=3,
+                stroke_fill=(0, 0, 0, 255),
+            )
+            cy += lh + 18
+
+        draw.rectangle([(0, h - bot_h), (w, h)], fill=(205, 32, 31, 238))
+        cta_font = load_korean_font(44)
+        cta_text = "▼ 아래 버튼 눌러 10분 풀버전 보기"
+        cb = draw.textbbox((0, 0), cta_text, font=cta_font)
+        draw.text(
+            ((w - (cb[2] - cb[0])) // 2, h - bot_h + (bot_h - (cb[3] - cb[1])) // 2 - 4),
+            cta_text,
+            font=cta_font,
+            fill=(255, 255, 255, 255),
+            stroke_width=2,
+            stroke_fill=(90, 0, 0, 255),
+        )
+        max_char_size = 820
+
     base = Image.alpha_composite(base, overlay)
 
-    emotion = scene.get("emotion", "neutral")
-    out_paths = {}
-    for state in ("closed", "open"):
+    for char_path, out_path in ((closed_png, out_closed), (open_png, out_open)):
         frame = base.copy()
-        char_img = load_character(emotion, state, 560)
-        if char_img:
-            frame.alpha_composite(char_img, (1920 - char_img.width - 30, 1080 - char_img.height))
-        p = f"{prefix}_{state}.png"
-        frame.convert("RGB").save(p)
-        out_paths[state] = p
-    return out_paths["closed"], out_paths["open"]
+        char_img = Image.open(char_path).convert("RGBA")
+        char_img.thumbnail((max_char_size, max_char_size), RESAMPLE)
+        cw, ch = char_img.size
+        if mode == "long":
+            px = max(0, w - cw - 40)
+            py = max(0, h - ch)
+        else:
+            px = max(0, (w - cw) // 2)
+            py = max(0, h - 170 - ch)
+        frame.alpha_composite(char_img, (px, py))
+        frame.convert("RGB").save(out_path, format="PNG")
 
 
-def build_shorts_frames(shorts_pkg, prefix):
-    base = generate_bg_image(shorts_pkg["image_prompt"], "9:16", (1080, 1920))
-    overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+def make_thumbnail(title_text: str, out_path: str) -> str:
+    w, h = 1280, 720
+    img = Image.new("RGB", (w, h), BG_FALLBACK_RGB)
+    draw = ImageDraw.Draw(img)
 
-    # 상단 후킹 배너
-    draw.rectangle([(0, 140), (1080, 420)], fill=(15, 20, 32, 215))
-    font_hook = ImageFont.truetype(FONT_BOLD, 68)
-    lines = textwrap.wrap(shorts_pkg["hook_text"], width=11)
-    y_pos = 190 if len(lines) > 1 else 240
-    for line in lines[:2]:
-        draw.text((80, y_pos), line, font=font_hook, fill=(255, 225, 60, 255))
-        y_pos += 90
+    # 상단 빨간 띠
+    band_h = 115
+    draw.rectangle([(0, 0), (w, band_h)], fill=(205, 32, 31))
+    top_font = load_korean_font(50)
+    badge = f"오늘의 뉴스 만담 | {TODAY_STR}"
+    bb = draw.textbbox((0, 0), badge, font=top_font)
+    draw.text(
+        ((w - (bb[2] - bb[0])) // 2, (band_h - (bb[3] - bb[1])) // 2 - 4),
+        badge,
+        font=top_font,
+        fill=(255, 255, 255),
+    )
 
-    # 하단 롱폼 클릭 유도 배너
-    draw.rectangle([(0, 1520), (1080, 1660)], fill=(200, 35, 51, 225))
-    font_cta = ImageFont.truetype(FONT_BOLD, 46)
-    draw.text((130, 1565), "👇 아래 버튼 눌러 10분 풀버전 보기", font=font_cta, fill=(255, 255, 255, 255))
-    base = Image.alpha_composite(base, overlay)
+    # 메인 제목 텍스트
+    main_font = load_korean_font(96)
+    lines = wrap_text(draw, title_text, main_font, w - 140)
+    if len(lines) > 3:
+        main_font = load_korean_font(76)
+        lines = wrap_text(draw, title_text, main_font, w - 140)[:3]
 
-    emotion = shorts_pkg.get("emotion", "angry")
-    out_paths = {}
-    for state in ("closed", "open"):
-        frame = base.copy()
-        char_img = load_character(emotion, state, 820)
-        if char_img:
-            frame.alpha_composite(char_img, ((1080 - char_img.width) // 2, 1520 - char_img.height))
-        p = f"{prefix}_{state}.png"
-        frame.convert("RGB").save(p)
-        out_paths[state] = p
-    return out_paths["closed"], out_paths["open"]
+    heights = [draw.textbbox((0, 0), ln, font=main_font)[3] - draw.textbbox((0, 0), ln, font=main_font)[1] for ln in lines]
+    total_h = sum(heights) + max(len(lines) - 1, 0) * 32
+    y = band_h + (h - band_h - total_h) // 2
+    for idx, (ln, lh) in enumerate(zip(lines, heights)):
+        lw = draw.textbbox((0, 0), ln, font=main_font)[2]
+        color = (255, 224, 51) if idx == 0 else (255, 255, 255)
+        draw.text(
+            ((w - lw) // 2, y),
+            ln,
+            font=main_font,
+            fill=color,
+            stroke_width=4,
+            stroke_fill=(0, 0, 0),
+        )
+        y += lh + 32
+
+    img.save(out_path, format="JPEG", quality=92)
+    return out_path
 
 
-def render_lipsync_clip(closed_img, open_img, audio_path, out_clip, width, height):
-    """오디오 볼륨을 0.1초 단위로 분석해 말할 때마다 입을 벌리는 립싱크 클립 생성"""
+# ============================================================
+# 9. 오디오 볼륨 기반 립싱크(0.1초) & FFmpeg 렌더링
+# ============================================================
+def compute_mouth_segments(audio_path: str, chunk_ms: int = 100) -> list[tuple[bool, float]]:
     audio = AudioSegment.from_file(audio_path)
-    chunk_ms = 100  # 0.1초 단위
-    threshold = max(audio.dBFS - 14, -42.0)
+    total_ms = len(audio)
+    if total_ms <= 0:
+        raise RuntimeError(f"오디오 길이가 0입니다: {audio_path}")
+
+    levels = []
+    for start in range(0, total_ms, chunk_ms):
+        chunk = audio[start : min(start + chunk_ms, total_ms)]
+        db = chunk.dBFS
+        levels.append(-100.0 if db == float("-inf") else db)
+
+    active = [v for v in levels if v > -52.0]
+    if active:
+        avg_db = sum(active) / len(active)
+        threshold = max(avg_db - 8.5, -42.0)
+    else:
+        threshold = -35.0
 
     segments = []
-    for i in range(0, len(audio), chunk_ms):
-        chunk = audio[i : i + chunk_ms]
-        is_open = chunk.dBFS > threshold
-        dur_sec = len(chunk) / 1000.0
-        if segments and segments[-1][0] == is_open:
-            segments[-1][1] += dur_sec
+    cur_state = None
+    cur_ms = 0
+
+    for i, db in enumerate(levels):
+        is_open = db >= threshold
+        dur_ms = min(chunk_ms, total_ms - i * chunk_ms)
+        if cur_state is None:
+            cur_state = is_open
+            cur_ms = dur_ms
+        elif is_open == cur_state:
+            cur_ms += dur_ms
         else:
-            segments.append([is_open, dur_sec])
+            segments.append((cur_state, cur_ms / 1000.0))
+            cur_state = is_open
+            cur_ms = dur_ms
 
-    concat_txt = f"{out_clip}_lip.txt"
+    if cur_state is not None and cur_ms > 0:
+        segments.append((cur_state, cur_ms / 1000.0))
+
+    # -shortest가 오디오를 자르지 않도록 마지막 프레임에 여유(0.15초) 추가
+    last_state, last_dur = segments[-1]
+    segments[-1] = (last_state, last_dur + 0.15)
+    return segments
+
+
+def render_scene_mp4(
+    closed_frame: str,
+    open_frame: str,
+    audio_path: str,
+    out_mp4: str,
+    concat_txt: str,
+):
+    segments = compute_mouth_segments(audio_path, chunk_ms=100)
+    abs_closed = os.path.abspath(closed_frame).replace("'", "'\\''")
+    abs_open = os.path.abspath(open_frame).replace("'", "'\\''")
+
+    lines = []
+    for is_open, dur in segments:
+        target = abs_open if is_open else abs_closed
+        lines.append(f"file '{target}'")
+        lines.append(f"duration {dur:.3f}")
+    # concat demuxer 규칙: 마지막 항목을 duration 없이 1회 추가
+    last_target = abs_open if segments[-1][0] else abs_closed
+    lines.append(f"file '{last_target}'")
+
     with open(concat_txt, "w", encoding="utf-8") as f:
-        for is_open, dur in segments:
-            img = open_img if is_open else closed_img
-            f.write(f"file '{img}'\n")
-            f.write(f"duration {dur:.3f}\n")
-        # FFmpeg concat 마지막 프레임 누락 방지
-        last_img = open_img if segments[-1][0] else closed_img
-        f.write(f"file '{last_img}'\n")
+        f.write("\n".join(lines) + "\n")
 
-    subprocess.run([
-        "ffmpeg", "-y",
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "concat", "-safe", "0", "-i", concat_txt,
         "-i", audio_path,
-        "-vf", f"scale={width}:{height}",
-        "-r", "25",
-        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
-        "-shortest", out_clip,
-    ], check=True)
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-r", "24", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-shortest", "-movflags", "+faststart",
+        out_mp4,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg 장면 렌더링 실패 ({out_mp4}): {res.stderr}")
 
 
-def create_thumbnail(line1, line2):
-    today_label = datetime.now(timezone(timedelta(hours=9))).strftime("%Y.%m.%d 아침 대서사 뉴스")
-    thumb = Image.new("RGB", (1280, 720), color=(18, 24, 38))
-    draw = ImageDraw.Draw(thumb)
-    draw.rectangle([(0, 0), (1280, 110)], fill=(200, 35, 51))
-    font_top = ImageFont.truetype(FONT_BOLD, 46)
-    font_main = ImageFont.truetype(FONT_BOLD, 92)
-    draw.text((60, 28), f"🔴 {today_label}", font=font_top, fill=(255, 255, 255))
-    draw.text((80, 220), line1, font=font_main, fill=(255, 220, 40))
-    draw.text((80, 380), line2, font=font_main, fill=(255, 255, 255))
-    thumb.save("thumbnail.png")
+def concat_mp4_files(mp4_list: list[str], out_mp4: str, list_txt: str):
+    lines = []
+    for p in mp4_list:
+        safe = os.path.abspath(p).replace("'", "'\\''")
+        lines.append(f"file '{safe}'")
+    with open(list_txt, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", list_txt,
+        "-c", "copy", "-movflags", "+faststart",
+        out_mp4,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg 영상 병합 실패: {res.stderr}")
 
 
-def get_youtube_client():
+# ============================================================
+# 10. 유튜브 비공개 업로드
+# ============================================================
+def build_youtube_client():
     creds = Credentials(
         token=None,
         refresh_token=YOUTUBE_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token",
+        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
         client_id=YOUTUBE_CLIENT_ID,
         client_secret=YOUTUBE_CLIENT_SECRET,
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        scopes=YOUTUBE_UPLOAD_SCOPE,
     )
     return build("youtube", "v3", credentials=creds)
 
 
-def upload_video(youtube, file_path, title, description, tags, thumb_path=None):
+def upload_video_private(
+    youtube,
+    video_path: str,
+    title: str,
+    description: str,
+    tags: list[str],
+    thumbnail_path: str | None = None,
+) -> str:
     body = {
         "snippet": {
-            "title": title[:95],
-            "description": description,
-            "tags": tags,
-            "categoryId": "25",
+            "title": title,
+            "description": sanitize_youtube_description(description),
+            "tags": sanitize_youtube_tags(tags),
+            "categoryId": "25",  # News & Politics
         },
-        "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False},
+        "status": {
+            "privacyStatus": "private",
+            "selfDeclaredMadeForKids": False,
+        },
     }
-    media = MediaFileUpload(file_path, chunksize=-1, resumable=True, mimetype="video/mp4")
-    video_id = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()["id"]
-    if thumb_path and os.path.exists(thumb_path):
+    media = MediaFileUpload(video_path, mimetype="video/mp4", resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = req.execute()
+    video_id = response["id"]
+
+    if thumbnail_path and os.path.exists(thumbnail_path):
         try:
-            youtube.thumbnails().set(
-                videoId=video_id,
-                media_body=MediaFileUpload(thumb_path, mimetype="image/png"),
-            ).execute()
+            thumb_media = MediaFileUpload(thumbnail_path, mimetype="image/jpeg")
+            youtube.thumbnails().set(videoId=video_id, media_body=thumb_media).execute()
+            print(f"[유튜브] 썸네일 업로드 완료: {video_id}")
         except Exception as e:
-            print("썸네일 적용 건너뜀:", e)
+            print(f"[경고] 썸네일 업로드 건너뜀 (채널 인증 여부 확인 필요): {e}")
+
     return video_id
 
 
-def notify_telegram(pkg, long_id, shorts_id):
-    full_script = "\n\n".join([f"[{s['scene_title']}]\n{s['narration']}" for s in pkg["scenes"]])
-    full_script += f"\n\n=== [쇼츠 대본] ===\n{pkg['shorts']['narration']}"
-    today_file = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d_news_script.txt")
-    with open(today_file, "w", encoding="utf-8") as f:
-        f.write(f"제목: {pkg['title']}\n\n{full_script}")
+# ============================================================
+# 11. 텔레그램 알림 및 대본 전송
+# ============================================================
+def send_telegram_message(text: str):
+    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    resp = requests.post(url, json=payload, timeout=30)
+    if resp.status_code != 200:
+        print(f"[경고] 텔레그램 메시지 전송 실패 ({resp.status_code}): {resp.text[:300]}")
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-    caption = (
-        f"✅ 만담 립싱크 롱폼 + 쇼츠 비공개 업로드 완료!\n\n"
-        f"🎥 롱폼: https://studio.youtube.com/video/{long_id}/edit\n"
-        f"📱 쇼츠: https://studio.youtube.com/video/{shorts_id}/edit\n\n"
-        f"👉 쇼츠 수정 화면 우측 '관련 동영상'에 오늘 롱폼을 연결한 뒤 둘 다 공개하세요!"
+
+def send_telegram_document(file_path: str, caption: str = ""):
+    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendDocument"
+    with open(file_path, "rb") as f:
+        resp = requests.post(
+            url,
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
+            files={"document": (os.path.basename(file_path), f, "text/plain; charset=utf-8")},
+            timeout=60,
+        )
+    if resp.status_code != 200:
+        print(f"[경고] 텔레그램 파일 전송 실패 ({resp.status_code}): {resp.text[:300]}")
+
+
+def save_script_txt(pkg: dict, out_path: str) -> str:
+    lines = [
+        f"=== {TODAY_STR} 만담 뉴스 대본 ===",
+        f"롱폼 제목: {pkg['title']}",
+        f"썸네일 문구: {pkg['thumbnail_text']}",
+        "",
+    ]
+    for i, sc in enumerate(pkg["long_scenes"], start=1):
+        lines.extend(
+            [
+                f"[장면 {i} - {sc['category']} / {sc['emotion']}] {sc['subtitle']}",
+                sc["narration"],
+                "",
+            ]
+        )
+    sh = pkg["shorts"]
+    lines.extend(
+        [
+            "=== 쇼츠 대본 ===",
+            f"쇼츠 제목: {sh['title']}",
+            f"후킹 자막: {sh['hook_text']} ({sh['emotion']})",
+            sh["narration"],
+            "",
+        ]
     )
-    with open(today_file, "rb") as f:
-        requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption}, files={"document": f}).raise_for_status()
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return out_path
+
+
+# ============================================================
+# 12. 메인 파이프라인
+# ============================================================
+def main():
+    print(f"=== [{TODAY_STR}] 만담 뉴스 봇 실행 시작 ===")
+
+    # 1) 뉴스 수집
+    news_data = collect_all_news()
+
+    # 2) 대본 패키지 생성 (503 자동 모델 폴백 적용)
+    pkg = generate_story_package(news_data)
+    script_txt = save_script_txt(pkg, os.path.join(OUTPUT_DIR, f"script_{DATE_TAG}.txt"))
+    print(f"[대본 생성 완료] 롱폼 장면 수: {len(pkg['long_scenes'])}")
+
+    # 3) 롱폼 장면별 음성 + 배경 + 립싱크 렌더링
+    long_mp4_parts = []
+    for idx, sc in enumerate(pkg["long_scenes"], start=1):
+        print(f"[롱폼 장면 {idx}/{len(pkg['long_scenes'])}] {sc['category']} ({sc['emotion']})")
+        mp3_path = os.path.join(OUTPUT_DIR, f"long_{idx}.mp3")
+        synthesize_tts(sc["narration"], mp3_path)
+
+        bg_img = generate_bg_image(sc["image_prompt"], 1920, 1080, "16:9")
+        closed_png, open_png = resolve_character_pair(sc["emotion"])
+        closed_frame = os.path.join(OUTPUT_DIR, f"long_{idx}_closed.png")
+        open_frame = os.path.join(OUTPUT_DIR, f"long_{idx}_open.png")
+        compose_scene_frames(
+            bg_img,
+            closed_png,
+            open_png,
+            closed_frame,
+            open_frame,
+            mode="long",
+            label_text=sc["subtitle"],
+            category=sc["category"],
+        )
+
+        scene_mp4 = os.path.join(OUTPUT_DIR, f"long_{idx}.mp4")
+        concat_txt = os.path.join(OUTPUT_DIR, f"long_{idx}_concat.txt")
+        render_scene_mp4(closed_frame, open_frame, mp3_path, scene_mp4, concat_txt)
+        long_mp4_parts.append(scene_mp4)
+
+    long_final_mp4 = os.path.join(OUTPUT_DIR, f"long_final_{DATE_TAG}.mp4")
+    concat_mp4_files(
+        long_mp4_parts,
+        long_final_mp4,
+        os.path.join(OUTPUT_DIR, "long_scenes_list.txt"),
+    )
+    print(f"[롱폼 완성] {long_final_mp4}")
+
+    # 4) 쇼츠 음성 + 배경 + 립싱크 렌더링
+    sh = pkg["shorts"]
+    print(f"[쇼츠 생성] ({sh['emotion']})")
+    sh_mp3 = os.path.join(OUTPUT_DIR, "shorts.mp3")
+    synthesize_tts(sh["narration"], sh_mp3)
+
+    sh_bg = generate_bg_image(sh["image_prompt"], 1080, 1920, "9:16")
+    sh_closed_png, sh_open_png = resolve_character_pair(sh["emotion"])
+    sh_closed_frame = os.path.join(OUTPUT_DIR, "shorts_closed.png")
+    sh_open_frame = os.path.join(OUTPUT_DIR, "shorts_open.png")
+    compose_scene_frames(
+        sh_bg,
+        sh_closed_png,
+        sh_open_png,
+        sh_closed_frame,
+        sh_open_frame,
+        mode="shorts",
+        label_text=sh["hook_text"],
+    )
+
+    sh_final_mp4 = os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4")
+    render_scene_mp4(
+        sh_closed_frame,
+        sh_open_frame,
+        sh_mp3,
+        sh_final_mp4,
+        os.path.join(OUTPUT_DIR, "shorts_concat.txt"),
+    )
+    print(f"[쇼츠 완성] {sh_final_mp4}")
+
+    # 5) 썸네일 생성
+    thumb_path = make_thumbnail(
+        pkg["thumbnail_text"],
+        os.path.join(OUTPUT_DIR, f"thumbnail_{DATE_TAG}.jpg"),
+    )
+
+    # 6) 유튜브 비공개 업로드
+    youtube = build_youtube_client()
+    long_title = sanitize_youtube_title(pkg["title"])
+    long_id = upload_video_private(
+        youtube,
+        long_final_mp4,
+        long_title,
+        pkg["description"],
+        pkg["tags"],
+        thumbnail_path=thumb_path,
+    )
+    print(f"[유튜브 롱폼 업로드 완료] video_id={long_id}")
+
+    shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
+    shorts_desc = f"{sh['description']}\n\n풀버전 보기: [https://youtu.be/](https://youtu.be/){long_id}"
+    shorts_id = upload_video_private(
+        youtube,
+        sh_final_mp4,
+        shorts_title,
+        shorts_desc,
+        list(pkg["tags"]) + ["Shorts"],
+    )
+    print(f"[유튜브 쇼츠 업로드 완료] video_id={shorts_id}")
+
+    # 7) 텔레그램 검수 링크 및 대본 발송
+    long_studio_url = f"[https://studio.youtube.com/video/](https://studio.youtube.com/video/){long_id}/edit"
+    shorts_studio_url = f"[https://studio.youtube.com/video/](https://studio.youtube.com/video/){shorts_id}/edit"
+    msg = (
+        f"<b>[{html.escape(TODAY_STR)}] 만담 뉴스 영상 업로드 완료 (비공개)</b>\n\n"
+        f"<b>롱폼:</b> {html.escape(long_title)}\n"
+        f"검수 링크: {long_studio_url}\n\n"
+        f"<b>쇼츠:</b> {html.escape(shorts_title)}\n"
+        f"검수 링크: {shorts_studio_url}\n\n"
+        "확인 후 YouTube Studio에서 쇼츠의 '관련 동영상'을 롱폼으로 연결하고 공개 전환하세요."
+    )
+    send_telegram_message(msg)
+    send_telegram_document(script_txt, caption=f"{TODAY_STR} 만담 뉴스 대본")
+    print("=== 전체 파이프라인 완료 ===")
 
 
 if __name__ == "__main__":
-    news_data = fetch_yesterday_news()
-    if not news_data.strip():
-        raise RuntimeError("수집된 뉴스가 없습니다.")
-
-    pkg = generate_story_package(news_data)
-
-    # 1. 롱폼 6개 장면 립싱크 클립 생성 및 합치기
-    clip_files = []
-    for idx, scene in enumerate(pkg["scenes"]):
-        audio_p = f"scene_{idx}.mp3"
-        clip_p = f"scene_{idx}.mp4"
-        print(f"롱폼 장면 {idx+1}/{len(pkg['scenes'])} 생성 중...")
-        generate_elevenlabs_audio(scene["narration"], audio_p)
-        closed_img, open_img = build_longform_frames(scene, f"scene_{idx}")
-        render_lipsync_clip(closed_img, open_img, audio_p, clip_p, 1920, 1080)
-        clip_files.append(clip_p)
-
-    with open("concat_list.txt", "w", encoding="utf-8") as f:
-        for cf in clip_files:
-            f.write(f"file '{cf}'\n")
-    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt", "-c", "copy", "video.mp4"], check=True)
-    create_thumbnail(pkg["thumbnail_line1"], pkg["thumbnail_line2"])
-
-    # 2. 쇼츠(9:16) 립싱크 영상 생성
-    print("쇼츠(9:16) 립싱크 영상 생성 중...")
-    generate_elevenlabs_audio(pkg["shorts"]["narration"], "shorts.mp3")
-    s_closed, s_open = build_shorts_frames(pkg["shorts"], "shorts")
-    render_lipsync_clip(s_closed, s_open, "shorts.mp3", "shorts.mp4", 1080, 1920)
-
-    # 3. 유튜브 업로드 (롱폼 + 쇼츠)
-    youtube = get_youtube_client()
-    long_id = upload_video(youtube, "video.mp4", pkg["title"], pkg["description"], pkg.get("tags", ["만담뉴스"]), "thumbnail.png")
-    shorts_id = upload_video(youtube, "shorts.mp4", pkg["shorts"]["title"], f"{pkg['description']}\n#Shorts", ["Shorts", "만담뉴스", "아침뉴스"])
-
-    notify_telegram(pkg, long_id, shorts_id)
-    print(f"전체 완료! 롱폼: {long_id}, 쇼츠: {shorts_id}")
+    main()
