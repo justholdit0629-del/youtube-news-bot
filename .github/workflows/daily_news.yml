@@ -17,12 +17,22 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 패키지 설치
-        run: pip install feedparser requests google-genai
+      - name: FFmpeg 및 한글 폰트 설치
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-nanum
 
-      - name: 뉴스 수집 및 대본 생성 실행
+      - name: Python 패키지 설치
+        run: pip install feedparser requests google-genai Pillow pydub google-api-python-client google-auth
+
+      - name: 만담 뉴스 영상(롱폼+쇼츠) 생성 및 업로드
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
         run: python news_bot.py
