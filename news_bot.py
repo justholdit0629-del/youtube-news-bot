@@ -117,7 +117,7 @@ def generate_script(news_text):
 {news_text}
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="model="gemini-3.5-pro",
         contents=prompt,
     )
     return response.text
