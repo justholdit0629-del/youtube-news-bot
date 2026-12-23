@@ -37,32 +37,35 @@ OUTPUT_DIR = "output"
 ASSETS_DIR = "assets"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
+# 방송국 우측 상단 로고 텍스트 (채널명 확정 시 여기만 수정)
+CHANNEL_NAME = "팩트체크"
+CHANNEL_SUB = "NEWS"
 
-# 크레딧 절약형 기본 모델 (더 강한 감정 연기를 원하면 "eleven_v4" 등으로 교체 가능)
+# 캐릭터 연출 모드: "auto"(초반 앵커샷 → 본론 원형 PiP), "pip"(항상 우측하단 원형), "anchor"(항상 좌측 앵커)
+CHAR_STYLE = "auto"
+
+PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
-# 음성 배속 (너무 빠르면 1.35~1.4로 조절)
-AUDIO_SPEED = 1.3
+AUDIO_SPEED = 1.3      # 요청하신 1.3배속
 FPS = 24
-BGM_VOLUME = 0.11  # 배경음악 크기 (0.08 ~ 0.15 권장)
-STOCK_CLIP_SEC = 12  # 스톡 영상 컷 전환 주기(초)
+BGM_VOLUME = 0.09      # BGM 파일이 있을 때만 적용
+STOCK_CLIP_SEC = 6     # 6초마다 배경 동영상 컷 전환 (방송 뉴스 템포)
 
 VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
 CATEGORIES = ["정치", "경제", "국제", "IT", "사회", "연예"]
 
-# 분야별 스튜디오 폴백 배경 테마 (상단, 하단, 글로우1, 글로우2, 포인트)
-CATEGORY_THEMES = {
-    "정치": ((10, 22, 46), (20, 32, 64), (220, 53, 69), (56, 130, 246), (255, 193, 7)),
-    "경제": ((8, 28, 34), (12, 42, 48), (16, 185, 129), (245, 158, 11), (52, 211, 153)),
-    "국제": ((10, 18, 52), (16, 30, 74), (14, 165, 233), (99, 102, 241), (56, 189, 248)),
-    "IT": ((18, 14, 48), (30, 20, 72), (139, 92, 246), (6, 182, 212), (167, 139, 250)),
-    "사회": ((24, 24, 34), (38, 34, 48), (245, 158, 11), (239, 68, 68), (251, 191, 36)),
-    "연예": ((34, 14, 40), (54, 18, 58), (236, 72, 153), (251, 146, 60), (244, 114, 182)),
+# 분야별 방송 포인트 컬러 (헤드라인 바 왼쪽 배지 및 폴백 배경용)
+CATEGORY_ACCENTS = {
+    "정치": (22, 58, 128),    # 딥 네이비
+    "경제": (14, 96, 82),     # 딥 에메랄드
+    "국제": (20, 72, 145),    # 로열 블루
+    "IT": (48, 36, 138),      # 테크 인디고
+    "사회": (178, 34, 34),    # 뉴스 레드
+    "연예": (142, 36, 108),   # 마젠타 퍼플
 }
-DEFAULT_THEME = ((14, 20, 38), (24, 34, 58), (56, 189, 248), (250, 204, 21), (255, 224, 51))
+DEFAULT_ACCENT = (18, 52, 118)
 
-# Pixabay는 짧고 명확한 1~2단어 영문 키워드 적중률이 높음
 CATEGORY_DEFAULT_KEYWORDS = {
     "정치": ["government", "building", "city", "meeting"],
     "경제": ["stock market", "finance", "business", "money"],
@@ -223,7 +226,7 @@ def wrap_text(
     return lines
 
 
-def split_subtitles(text: str, max_chars: int = 34) -> list[str]:
+def split_subtitles(text: str, max_chars: int = 32) -> list[str]:
     clean = " ".join(str(text or "").split())
     if not clean:
         return [""]
@@ -354,20 +357,6 @@ def collect_all_news() -> dict:
     return news_data
 
 
-def build_ticker_headlines(news_data: dict, pkg: dict) -> list[str]:
-    lines = []
-    for cat in CATEGORIES:
-        rows = news_data.get(cat, [])
-        for r in rows[:2]:
-            t = str(r.get("title") or "").strip()
-            if t:
-                lines.append(f"[{cat}] {t[:52]}")
-    if not lines:
-        for sc in pkg.get("long_scenes", []):
-            lines.append(f"[{sc['category']}] {sc['subtitle']}")
-    return lines[:10] if lines else [f"{TODAY_STR} 오늘의 핵심 뉴스 만담"]
-
-
 # ============================================================
 # 5. Gemini 모델 목록 캐시 및 503 자동 폴백
 # ============================================================
@@ -488,26 +477,8 @@ def generate_content_with_fallback(
 
 
 # ============================================================
-# 6. 하이텐션 만담 대본 + 스톡 키워드 + 2줄 썸네일 문구 생성
+# 6. 하이텐션 만담 대본 + 스톡 키워드 + 방송 헤드라인 생성
 # ============================================================
-def _fallback_key_points(category: str, news_data: dict, narration: str) -> list[str]:
-    pts = []
-    for row in news_data.get(category, [])[:3]:
-        t = str(row.get("title") or "").strip()
-        if t:
-            pts.append(t[:28])
-    if len(pts) < 3:
-        sents = split_subtitles(narration, max_chars=26)
-        for s in sents:
-            if s and s not in pts:
-                pts.append(s[:28])
-            if len(pts) >= 3:
-                break
-    while len(pts) < 3:
-        pts.append(f"{category} 주요 쟁점과 향후 전망 점검")
-    return pts[:3]
-
-
 def _normalize_keywords(raw_kws, category: str) -> list[str]:
     kws = []
     if isinstance(raw_kws, list):
@@ -516,11 +487,11 @@ def _normalize_keywords(raw_kws, category: str) -> list[str]:
             if clean and clean.lower() not in [x.lower() for x in kws]:
                 kws.append(clean[:36])
     for dk in CATEGORY_DEFAULT_KEYWORDS.get(category, ["city", "business"]):
-        if len(kws) >= 6:
+        if len(kws) >= 8:
             break
         if dk.lower() not in [x.lower() for x in kws]:
             kws.append(dk)
-    return kws[:6]
+    return kws[:8]
 
 
 def generate_story_package(news_data: dict) -> dict:
@@ -548,29 +519,30 @@ def generate_story_package(news_data: dict) -> dict:
 2. 정치 분야는 특정 진영에 치우치지 않고 양쪽 입장과 쟁점을 균형 있게 풀어내세요.
 3. 확인되지 않은 구체적 수치나 사건을 지어내지 말고, 수집된 헤드라인에서 확인 가능한 내용 중심으로 해설하세요.
 4. 분량:
-   - long_scenes 6개 합계: 공백 포함 약 5,000~5,500자 (장면당 약 830~920자).
-   - shorts narration: 공백 포함 약 300~380자 (가장 흥미로운 이슈 1개를 뽑아 풀버전 시청을 유도).
-5. 썸네일 문구(2줄 핵심 카피):
+   - long_scenes 6개 합계: 공백 포함 약 4,500~5,000자 (장면당 약 750~850자).
+   - shorts narration: 공백 포함 약 280~350자 (가장 흥미로운 이슈 1개를 뽑아 풀버전 시청을 유도).
+5. 방송 하단 헤드라인(subtitle):
+   - MBC·KNN 뉴스 하단 흰색 바에 들어갈 1줄 핵심 뉴스 제목 (공백 포함 20~28자, 예: "인간의 통제를 벗어난 AI··· '체르노빌급 재앙' 경고")
+6. 썸네일 문구(2줄 핵심 카피):
    - thumbnail_top: 상단 작은 보조 문구 (예: "오늘 난리 난 이유", 10자 이내)
-   - thumbnail_line1: 흰색 1번째 초대형 줄 (공백 포함 7~11자, 예: "요즘 돈 번다는 애들")
-   - thumbnail_line2: 노란색 2번째 초대형 줄 (공백 포함 7~11자, 예: "도대체 어떻게 하는 건지")
-6. stock_keywords: Pixabay 무료 스톡 영상 검색용 **짧은 영어 키워드 3개** (각 1~2단어, 추상적·분위기 있는 영어, 특정 한국인 이름 금지, 예: ["stock market", "city night", "business"]).
-7. emotion 값은 반드시 다음 5개 중 하나만 사용하세요: neutral, happy, angry, sad, surprised
+   - thumbnail_line1: 흰색 1번째 초대형 줄 (공백 포함 7~11자)
+   - thumbnail_line2: 노란색 2번째 초대형 줄 (공백 포함 7~11자)
+7. stock_keywords: Pixabay 무료 스톡 영상 검색용 **짧은 영어 키워드 5개** (각 1~2단어, 장면 내용에 어울리는 역동적인 배경, 특정 한국인 이름 금지).
+8. emotion 값은 반드시 다음 5개 중 하나만 사용하세요: neutral, happy, angry, sad, surprised
 
 [반드시 아래 JSON 스키마로만 응답]
 {{
   "title": "클릭을 유도하는 롱폼 유튜브 제목 (55자 이내)",
   "description": "유튜브 설명글 (요약 + 해시태그 포함)",
-  "tags": ["뉴스", "오늘의뉴스", "이슈정리", "만담뉴스"],
+  "tags": ["뉴스", "오늘의뉴스", "이슈정리", "팩트체크"],
   "thumbnail_top": "오늘 핵심 정리",
   "thumbnail_line1": "흰색 첫째 줄 7~11자",
   "thumbnail_line2": "노란 둘째 줄 7~11자",
   "long_scenes": [
     {{
       "category": "정치",
-      "subtitle": "화면 상단 배너용 짧은 장면 소제목 (22자 이내)",
-      "key_points": ["핵심 요약 1 (24자 이내)", "핵심 요약 2 (24자 이내)", "핵심 요약 3 (24자 이내)"],
-      "stock_keywords": ["government", "city", "meeting"],
+      "subtitle": "방송 하단 흰색 바용 뉴스 헤드라인 (20~28자)",
+      "stock_keywords": ["government", "city", "meeting", "building", "flag"],
       "emotion": "neutral",
       "narration": "해당 장면의 하이텐션 낭독 대사"
     }}
@@ -578,9 +550,8 @@ def generate_story_package(news_data: dict) -> dict:
   "shorts": {{
     "title": "쇼츠 제목 (45자 이내)",
     "description": "쇼츠 설명글 (풀버전 안내 포함)",
-    "hook_text": "쇼츠 상단 노란 후킹 문구 (20자 이내)",
-    "key_point": "쇼츠 핵심 한 줄 요약 (22자 이내)",
-    "stock_keywords": ["breaking news", "city night"],
+    "hook_text": "쇼츠 상단 후킹 헤드라인 (18자 이내)",
+    "stock_keywords": ["breaking news", "city night", "technology"],
     "emotion": "surprised",
     "narration": "쇼츠 하이텐션 낭독 대사"
   }}
@@ -614,19 +585,10 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
         if not narration:
             continue
 
-        raw_pts = sc.get("key_points")
-        if isinstance(raw_pts, list):
-            kps = [re.sub(r"[*_#`]+", "", str(x)).strip()[:34] for x in raw_pts if str(x).strip()][:3]
-        else:
-            kps = []
-        if len(kps) < 3:
-            kps = _fallback_key_points(cat, news_data, narration)
-
         normalized_scenes.append(
             {
                 "category": cat,
-                "subtitle": str(sc.get("subtitle") or f"{cat} 주요 소식").strip(),
-                "key_points": kps,
+                "subtitle": str(sc.get("subtitle") or f"{cat} 주요 소식 핵심 정리").strip(),
                 "stock_keywords": _normalize_keywords(sc.get("stock_keywords"), cat),
                 "emotion": emotion,
                 "narration": narration,
@@ -642,8 +604,7 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
         sh_emotion = "surprised"
     sh_narration = re.sub(r"[*_#`]+", "", str(shorts.get("narration") or "")).strip()
     if not sh_narration:
-        sh_narration = normalized_scenes[0]["narration"][:350]
-    sh_key_point = str(shorts.get("key_point") or normalized_scenes[0]["subtitle"]).strip()[:28]
+        sh_narration = normalized_scenes[0]["narration"][:320]
 
     lead_cat = normalized_scenes[0]["category"]
     t_line1 = str(pkg.get("thumbnail_line1") or "").strip()
@@ -657,7 +618,7 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
     return {
         "title": str(pkg.get("title") or f"{TODAY_STR} 오늘의 핵심 뉴스 만담").strip(),
         "description": str(pkg.get("description") or f"{TODAY_STR} 주요 6대 분야 뉴스 정리").strip(),
-        "tags": pkg.get("tags") or ["오늘의뉴스", "뉴스정리", "만담뉴스"],
+        "tags": pkg.get("tags") or ["오늘의뉴스", "뉴스정리", "팩트체크"],
         "thumbnail_top": str(pkg.get("thumbnail_top") or f"{TODAY_STR[:5]} 핵심 이슈").strip()[:16],
         "thumbnail_line1": t_line1[:16],
         "thumbnail_line2": t_line2[:16],
@@ -666,7 +627,6 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
             "title": str(shorts.get("title") or f"{TODAY_STR} 핵심 뉴스 한눈에").strip(),
             "description": str(shorts.get("description") or "전체 내용은 풀버전에서 확인하세요.").strip(),
             "hook_text": str(shorts.get("hook_text") or "오늘 난리 난 소식!").strip(),
-            "key_point": sh_key_point,
             "stock_keywords": _normalize_keywords(shorts.get("stock_keywords"), lead_cat),
             "emotion": sh_emotion,
             "narration": sh_narration,
@@ -675,7 +635,7 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
 
 
 # ============================================================
-# 7. Pixabay 무료 스톡 영상 자동 수집 및 컷 편집
+# 7. Pixabay 무료 스톡 영상 자동 수집 (6초 빠른 컷 전환)
 # ============================================================
 def _pick_best_pixabay_url(videos_dict: dict, prefer_portrait: bool) -> str | None:
     if not isinstance(videos_dict, dict):
@@ -690,7 +650,6 @@ def _pick_best_pixabay_url(videos_dict: dict, prefer_portrait: bool) -> str | No
             continue
         w = int(info.get("width") or 0)
         h = int(info.get("height") or 0)
-        # 4K 대용량 회피 + 720p~1080p 우선 선택
         too_big = 1 if max(w, h) > 2200 else 0
         orient_ok = 1 if ((h >= w) if prefer_portrait else (w >= h)) else 0
         target_w = 720 if prefer_portrait else 1280
@@ -703,14 +662,13 @@ def _pick_best_pixabay_url(videos_dict: dict, prefer_portrait: bool) -> str | No
     return candidates[0][3]
 
 
-def search_pixabay_clips(keywords: list[str], prefer_portrait: bool, max_clips: int = 4) -> list[tuple[int, str]]:
+def search_pixabay_clips(keywords: list[str], prefer_portrait: bool, max_clips: int = 6) -> list[tuple[int, str]]:
     if not PIXABAY_API_KEY:
         return []
 
     url = _url(("pixabay", "com"), "/api/videos/")
     headers = {"User-Agent": "Mozilla/5.0"}
 
-    # 다단어 키워드가 0건일 때 첫 단어로도 재시도할 수 있게 검색 후보 확장
     search_queue = []
     for kw in keywords:
         clean = " ".join(str(kw or "").split())[:90]
@@ -731,16 +689,15 @@ def search_pixabay_clips(keywords: list[str], prefer_portrait: bool, max_clips: 
                 "key": PIXABAY_API_KEY,
                 "q": kw,
                 "safesearch": "true",
-                "per_page": 8,
+                "per_page": 10,
             }
             resp = requests.get(url, headers=headers, params=params, timeout=20)
             if resp.status_code != 200:
-                print(f"[경고] Pixabay 검색 실패 ({kw}, HTTP {resp.status_code}): {resp.text[:160]}")
+                print(f"[경고] Pixabay 검색 실패 ({kw}, HTTP {resp.status_code})")
                 time.sleep(0.5)
                 continue
             data = resp.json()
-            hits = data.get("hits") or []
-            for hit in hits:
+            for hit in data.get("hits") or []:
                 vid = int(hit.get("id") or 0)
                 if not vid or vid in USED_STOCK_IDS:
                     continue
@@ -752,7 +709,7 @@ def search_pixabay_clips(keywords: list[str], prefer_portrait: bool, max_clips: 
                     picked.append((vid, v_url))
                     if len(picked) >= max_clips:
                         break
-            time.sleep(0.3)
+            time.sleep(0.25)
         except Exception as e:
             print(f"[경고] Pixabay 검색 예외 ({kw}): {e}")
     return picked
@@ -769,10 +726,10 @@ def prepare_pixabay_bg_video(
         return None
 
     prefer_portrait = height > width
-    need_clips = max(2, min(5, int(math.ceil(target_dur / STOCK_CLIP_SEC))))
+    need_clips = max(3, min(7, int(math.ceil(target_dur / STOCK_CLIP_SEC))))
     clips = search_pixabay_clips(keywords, prefer_portrait=prefer_portrait, max_clips=need_clips)
     if not clips:
-        print(f"[안내] Pixabay 일치 영상 없음({keywords[:3]}) → 스튜디오 그래픽 배경 대체")
+        print(f"[안내] Pixabay 일치 영상 없음({keywords[:3]}) → 방송 스튜디오 그래픽 배경 대체")
         return None
 
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -790,10 +747,11 @@ def prepare_pixabay_bg_video(
             if not os.path.exists(raw_path) or os.path.getsize(raw_path) < 10000:
                 continue
 
+            # 방송 자료화면처럼 선명한 색감 유지 (불필요한 암전 제거)
             vf = (
                 f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},fps={FPS},setsar=1,"
-                "eq=brightness=-0.10:contrast=1.06:saturation=0.88"
+                "eq=contrast=1.05:saturation=1.04"
             )
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -801,15 +759,13 @@ def prepare_pixabay_bg_video(
                 "-t", str(STOCK_CLIP_SEC),
                 "-vf", vf,
                 "-an",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
                 "-pix_fmt", "yuv420p",
                 norm_path,
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0 and os.path.exists(norm_path):
                 norm_paths.append(norm_path)
-            else:
-                print(f"[경고] 스톡 클립 정규화 실패 (id={vid}): {res.stderr[:200]}")
         except Exception as e:
             print(f"[경고] 스톡 클립 다운로드 실패 (id={vid}): {e}")
         finally:
@@ -824,7 +780,6 @@ def prepare_pixabay_bg_video(
 
     bg_mp4 = f"{out_prefix}_bg_stock.mp4"
     if len(norm_paths) == 1:
-        print(f"[스톡 배경 준비 완료] Pixabay 1개 컷 적용 ({keywords[:2]})")
         return norm_paths[0]
 
     list_txt = f"{out_prefix}_bg_stock_list.txt"
@@ -841,13 +796,13 @@ def prepare_pixabay_bg_video(
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0 and os.path.exists(bg_mp4):
-        print(f"[스톡 배경 준비 완료] Pixabay {len(norm_paths)}개 컷 조합 ({keywords[:2]})")
+        print(f"[스톡 배경 준비 완료] Pixabay {len(norm_paths)}개 컷 조합 ({STOCK_CLIP_SEC}초 간격)")
         return bg_mp4
     return norm_paths[0]
 
 
 # ============================================================
-# 8. 폴백용 스튜디오 테마 그래픽 배경 생성
+# 8. 폴백용 깔끔한 방송국 스튜디오 배경
 # ============================================================
 def _lerp_color(c1, c2, t: float):
     return (
@@ -858,7 +813,9 @@ def _lerp_color(c1, c2, t: float):
 
 
 def create_broadcast_bg(category: str, width: int, height: int) -> Image.Image:
-    c_top, c_bot, glow1, glow2, accent = CATEGORY_THEMES.get(category, DEFAULT_THEME)
+    accent = CATEGORY_ACCENTS.get(category, DEFAULT_ACCENT)
+    c_top = (max(8, accent[0] // 3), max(12, accent[1] // 3), max(28, accent[2] // 2))
+    c_bot = (6, 10, 22)
 
     gw, gh = 48, 27
     grad = Image.new("RGB", (gw, gh))
@@ -867,50 +824,18 @@ def create_broadcast_bg(category: str, width: int, height: int) -> Image.Image:
         ty = y / max(gh - 1, 1)
         for x in range(gw):
             tx = x / max(gw - 1, 1)
-            mix = 0.65 * ty + 0.35 * tx
-            px[x, y] = _lerp_color(c_top, c_bot, mix)
+            px[x, y] = _lerp_color(c_top, c_bot, 0.7 * ty + 0.3 * tx)
     bg = grad.resize((width, height), resample=Image.BICUBIC).convert("RGBA")
 
-    glow_layer = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow_layer)
-    gd.ellipse((-25, -20, 88, 62), fill=(glow1[0], glow1[1], glow1[2], 125))
-    gd.ellipse((86, 18, 190, 110), fill=(glow2[0], glow2[1], glow2[2], 115))
-    gd.ellipse((35, 38, 120, 95), fill=(accent[0], accent[1], accent[2], 55))
-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(14))
-    glow_layer = glow_layer.resize((width, height), resample=Image.BICUBIC)
-    bg = Image.alpha_composite(bg, glow_layer)
-
-    deco = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(deco)
-    step = 90 if width >= height else 80
-    for gx in range(0, width, step):
-        dd.line([(gx, 0), (gx, height)], fill=(255, 255, 255, 13), width=1)
-    for gy in range(0, height, step):
-        dd.line([(0, gy), (width, gy)], fill=(255, 255, 255, 13), width=1)
-
-    horizon_y = int(height * 0.56)
-    cx = width // 2
-    for i in range(-8, 9):
-        dd.line(
-            [(cx + i * (width // 18), horizon_y), (cx + i * (width // 6), height)],
-            fill=(accent[0], accent[1], accent[2], 24),
-            width=2,
-        )
-
-    r_big = int(min(width, height) * 0.52)
-    ring_cx = int(width * 0.80)
-    ring_cy = int(height * 0.52)
-    dd.ellipse(
-        (ring_cx - r_big, ring_cy - r_big, ring_cx + r_big, ring_cy + r_big),
-        outline=(accent[0], accent[1], accent[2], 45),
-        width=3,
-    )
-    bg = Image.alpha_composite(bg, deco)
-    return bg.convert("RGB")
+    glow = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((10, -10, 130, 75), fill=(accent[0], accent[1], accent[2], 140))
+    glow = glow.filter(ImageFilter.GaussianBlur(16)).resize((width, height), resample=Image.BICUBIC)
+    return Image.alpha_composite(bg, glow).convert("RGB")
 
 
 # ============================================================
-# 9. ElevenLabs TTS 생성 (텐션 강화) + FFmpeg 배속 변환
+# 9. ElevenLabs TTS 생성 + 1.3배속 변환
 # ============================================================
 def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
     url = _url(("api", "elevenlabs", "io"), f"/v1/text-to-speech/{ELEVENLABS_VOICE_ID}")
@@ -962,12 +887,11 @@ def speed_up_audio(in_mp3: str, out_wav: str, speed: float = AUDIO_SPEED) -> str
         filters.append("atempo=0.5")
         remain /= 0.5
     filters.append(f"atempo={remain:.4f}")
-    atempo_chain = ",".join(filters)
 
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", in_mp3,
-        "-filter:a", atempo_chain,
+        "-filter:a", ",".join(filters),
         "-ar", "44100", "-ac", "2",
         "-c:a", "pcm_s16le",
         out_wav,
@@ -979,7 +903,7 @@ def speed_up_audio(in_mp3: str, out_wav: str, speed: float = AUDIO_SPEED) -> str
 
 
 # ============================================================
-# 10. 캐릭터 탐색 / 투명 HUD 프레임 / 레퍼런스형 칠판 썸네일
+# 10. 방송국 뉴스 스타일 HUD (MBC/KNN 레퍼런스 기반) + 칠판 썸네일
 # ============================================================
 def resolve_character_pair(emotion: str) -> tuple[str, str]:
     target = emotion if emotion in VALID_EMOTIONS else "neutral"
@@ -998,7 +922,6 @@ def resolve_character_pair(emotion: str) -> tuple[str, str]:
         c_any = next((p for k, p in files.items() if "closed" in k), None)
         o_any = next((p for k, p in files.items() if "open" in k), None)
         if c_any and o_any:
-            print(f"[경고] '{target}' 캐릭터 이미지를 찾지 못해 대체 파일을 사용합니다.")
             return c_any, o_any
 
     raise FileNotFoundError(
@@ -1016,266 +939,222 @@ def _draw_centered_text(draw, box, text, font, fill, stroke_width=0, stroke_fill
     draw.text((tx, ty), text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=stroke_fill)
 
 
-def build_ticker_assets(headlines: list[str], out_ticker_png: str, out_badge_png: str):
-    badge_w, badge_h = 190, 54
-    badge = Image.new("RGBA", (badge_w, badge_h), (205, 32, 31, 255))
-    bd = ImageDraw.Draw(badge)
-    bd.rectangle([(badge_w - 3, 0), (badge_w, badge_h)], fill=(255, 224, 51, 255))
-    bf = load_korean_font(28)
-    _draw_centered_text(bd, (0, 0, badge_w - 3, badge_h), "LIVE 뉴스", bf, (255, 255, 255, 255))
-    badge.save(out_badge_png, format="PNG")
+def _make_circular_pip_avatar(char_path: str, diameter: int = 232, bounce: int = 0) -> Image.Image:
+    """우측 하단 방송국 원형 PiP 아바타 생성 (안티앨리어싱 원형 마스크)"""
+    src = Image.open(char_path).convert("RGBA")
+    # 상반신/얼굴이 원 중앙에 예쁘게 들어오도록 상단 기준 크롭
+    sw, sh = src.size
+    crop_h = int(min(sh, sw * 1.15))
+    cropped = src.crop((0, 0, sw, crop_h))
+    cropped = ImageOps.fit(cropped, (diameter, diameter), method=RESAMPLE, centering=(0.5, 0.15))
 
-    tf = load_korean_font(28)
-    dummy = Image.new("RGBA", (10, 10))
-    dd = ImageDraw.Draw(dummy)
-    sep = "    ◆    "
+    # 깔끔한 밝은 스튜디오 원형 배경 위에 캐릭터 합성
+    circle_bg = Image.new("RGBA", (diameter, diameter), (228, 234, 242, 255))
+    circle_bg.alpha_composite(cropped, (0, bounce))
 
-    chosen = []
-    cur_w = 40
-    for hline in headlines:
-        piece = hline + sep
-        pw = dd.textbbox((0, 0), piece, font=tf)[2]
-        if cur_w + pw > 5400 and chosen:
-            break
-        chosen.append(hline)
-        cur_w += pw
+    # 4배 해상도 원형 마스크로 톱니 없는 매끄러운 원형 테두리 생성
+    big = diameter * 4
+    mask = Image.new("L", (big, big), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse((8, 8, big - 8, big - 8), fill=255)
+    mask = mask.resize((diameter, diameter), resample=RESAMPLE)
 
-    ticker_text = sep.join(chosen) + sep
-    tw = max(400, dd.textbbox((0, 0), ticker_text, font=tf)[2] + 60)
-    ticker_img = Image.new("RGBA", (tw, badge_h), (0, 0, 0, 0))
-    td = ImageDraw.Draw(ticker_img)
-    bb = td.textbbox((0, 0), ticker_text, font=tf)
-    ty = (badge_h - (bb[3] - bb[1])) // 2 - bb[1]
-    td.text((20, ty), ticker_text, font=tf, fill=(255, 245, 200, 255), stroke_width=1, stroke_fill=(0, 0, 0, 200))
-    ticker_img.save(out_ticker_png, format="PNG")
+    out = Image.new("RGBA", (diameter + 16, diameter + 16), (0, 0, 0, 0))
+    # 부드러운 그림자
+    shadow = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 140))
+    shadow.putalpha(mask)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(5))
+    out.alpha_composite(shadow, (8, 10))
+
+    circle_bg.putalpha(mask)
+    out.alpha_composite(circle_bg, (8, 8))
+
+    # 얇고 세련된 화이트 링 테두리
+    ring_big = Image.new("RGBA", (big + 64, big + 64), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring_big)
+    rd.ellipse((32, 32, big + 32, big + 32), outline=(255, 255, 255, 235), width=16)
+    ring = ring_big.resize((diameter + 16, diameter + 16), resample=RESAMPLE)
+    out = Image.alpha_composite(out, ring)
+    return out
 
 
-def build_progress_bar_png(width: int, height: int, rgb: tuple[int, int, int], out_png: str):
-    bar = Image.new("RGBA", (width, height), (rgb[0], rgb[1], rgb[2], 255))
-    bar.save(out_png, format="PNG")
-
-
-def _build_long_card_layer(
-    width: int,
-    height: int,
-    scene_idx: int,
-    total_scenes: int,
+def _draw_broadcast_chrome_long(
+    layer: Image.Image,
     category: str,
-    subtitle: str,
-    key_points: list[str],
-    phase: int,
-) -> Image.Image:
-    _, _, _, _, accent = CATEGORY_THEMES.get(category, DEFAULT_THEME)
-    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    headline: str,
+    show_source_tag: bool,
+    has_pip_right: bool,
+):
+    """MBC/KNN 스타일: 우측 상단 방송 로고 + 좌측 상단 자료화면 배지 + 하단 흰색 헤드라인 바"""
+    w, h = layer.size
     draw = ImageDraw.Draw(layer)
+    accent = CATEGORY_ACCENTS.get(category, DEFAULT_ACCENT)
 
-    draw.rectangle([(0, 0), (width, 106)], fill=(8, 12, 24, 212))
-    draw.rectangle([(0, 102), (width, 106)], fill=(accent[0], accent[1], accent[2], 240))
+    # 1) 우측 상단 깔끔한 방송국 워터마크 로고
+    logo_f = load_korean_font(44)
+    sub_f = load_korean_font(22)
+    lbb = draw.textbbox((0, 0), CHANNEL_NAME, font=logo_f)
+    lw = lbb[2] - lbb[0]
+    lx = w - lw - 54
+    ly = 38
+    draw.text((lx + 2, ly + 3), CHANNEL_NAME, font=logo_f, fill=(0, 0, 0, 140))
+    draw.text((lx, ly), CHANNEL_NAME, font=logo_f, fill=(255, 255, 255, 240))
+    sbb = draw.textbbox((0, 0), CHANNEL_SUB, font=sub_f)
+    sw = sbb[2] - sbb[0]
+    sx = w - sw - 54
+    sy = ly + (lbb[3] - lbb[1]) + 8
+    draw.text((sx + 2, sy + 2), CHANNEL_SUB, font=sub_f, fill=(0, 0, 0, 140))
+    draw.text((sx, sy), CHANNEL_SUB, font=sub_f, fill=(220, 232, 248, 225))
 
-    pill_font = load_korean_font(30)
-    pill_text = f"{scene_idx:02d}/{total_scenes:02d}  {category}"
-    pb = draw.textbbox((0, 0), pill_text, font=pill_font)
-    pill_w = max(180, (pb[2] - pb[0]) + 42)
-    draw.rounded_rectangle([(52, 25), (52 + pill_w, 81)], radius=12, fill=(accent[0], accent[1], accent[2], 245))
-    _draw_centered_text(draw, (52, 25, 52 + pill_w, 81), pill_text, pill_font, (12, 16, 26, 255))
+    # 2) 좌측 상단 미니 배지 (KNN 스타일: 카테고리 + 자료화면)
+    tag_f = load_korean_font(24)
+    cat_label = f" {category} 이슈 "
+    cbb = draw.textbbox((0, 0), cat_label, font=tag_f)
+    cw = (cbb[2] - cbb[0]) + 24
+    draw.rectangle([(54, 42), (54 + cw, 82)], fill=(accent[0], accent[1], accent[2], 235))
+    _draw_centered_text(draw, (54, 42, 54 + cw, 82), cat_label, tag_f, (255, 255, 255, 255))
 
-    hdr_font = load_korean_font(42)
-    hdr_max_w = width - (52 + pill_w + 30) - 270
-    hdr_lines = wrap_text(draw, subtitle, hdr_font, hdr_max_w)
-    if len(hdr_lines) > 1:
-        hdr_font = load_korean_font(34)
-        hdr_lines = wrap_text(draw, subtitle, hdr_font, hdr_max_w)
-    hdr_text = hdr_lines[0] if hdr_lines else subtitle
-    hb = draw.textbbox((0, 0), hdr_text, font=hdr_font)
-    draw.text(
-        (52 + pill_w + 28, 54 - (hb[3] - hb[1]) // 2 - hb[1]),
-        hdr_text,
-        font=hdr_font,
-        fill=(255, 255, 255, 255),
-    )
+    if show_source_tag:
+        src_f = load_korean_font(22)
+        draw.rectangle([(54, 88), (168, 122)], fill=(255, 255, 255, 230))
+        _draw_centered_text(draw, (54, 88, 168, 122), "자료화면", src_f, (22, 28, 40, 255))
 
-    ch_font = load_korean_font(26)
-    _draw_centered_text(draw, (width - 250, 25, width - 40, 81), TODAY_STR, ch_font, (205, 218, 238, 235))
+    # 3) 하단 방송국 스타일 흰색 헤드라인 바 (Lower-Third)
+    bar_x0 = 54
+    bar_x1 = 1665 if has_pip_right else 1866
+    bar_y0 = 928
+    bar_y1 = 1026
 
-    # 좌측 반투명 글래스 브리핑 카드
-    card_box = (56, 144, 1110, 694)
-    draw.rounded_rectangle(card_box, radius=24, fill=(8, 14, 28, 176), outline=(accent[0], accent[1], accent[2], 165), width=3)
+    # 은은한 드롭 섀도우
+    draw.rectangle([(bar_x0 + 4, bar_y0 + 6), (bar_x1 + 4, bar_y1 + 6)], fill=(0, 0, 0, 110))
+    # 순백색 메인 바
+    draw.rectangle([(bar_x0, bar_y0), (bar_x1, bar_y1)], fill=(250, 252, 255, 248))
+    # 왼쪽 컬러 로고 블록
+    badge_w = 186
+    draw.rectangle([(bar_x0, bar_y0), (bar_x0 + badge_w, bar_y1)], fill=(accent[0], accent[1], accent[2], 255))
+    # 상단 얇은 포인트 라인
+    draw.rectangle([(bar_x0 + badge_w, bar_y0), (bar_x1, bar_y0 + 5)], fill=(accent[0], accent[1], accent[2], 255))
 
-    tag_font = load_korean_font(25)
-    draw.text((92, 170), "▶ TODAY BRIEFING", font=tag_font, fill=(accent[0], accent[1], accent[2], 255))
+    b_top_f = load_korean_font(30)
+    b_bot_f = load_korean_font(22)
+    _draw_centered_text(draw, (bar_x0, bar_y0 + 12, bar_x0 + badge_w, bar_y0 + 54), category, b_top_f, (255, 255, 255, 255))
+    _draw_centered_text(draw, (bar_x0, bar_y0 + 56, bar_x0 + badge_w, bar_y1 - 8), "FACT CHECK", b_bot_f, (255, 224, 51, 255))
 
-    title_font = load_korean_font(42)
-    t_lines = wrap_text(draw, subtitle, title_font, 980)
-    if len(t_lines) > 2:
-        title_font = load_korean_font(36)
-        t_lines = wrap_text(draw, subtitle, title_font, 980)[:2]
-    ty = 212
-    for ln in t_lines:
-        draw.text((92, ty), ln, font=title_font, fill=(255, 255, 255, 255), stroke_width=1, stroke_fill=(0, 0, 0, 200))
-        lb = draw.textbbox((0, 0), ln, font=title_font)
-        ty += (lb[3] - lb[1]) + 12
-
-    draw.line([(92, ty + 8), (1070, ty + 8)], fill=(255, 255, 255, 65), width=2)
-
-    pt_start_y = max(ty + 28, 326)
-    pt_h = 96
-    pt_gap = 16
-    pt_font = load_korean_font(32)
-    num_font = load_korean_font(30)
-
-    for i, pt in enumerate(key_points[:3]):
-        py0 = pt_start_y + i * (pt_h + pt_gap)
-        py1 = py0 + pt_h
-        if py1 > 674:
+    # 헤드라인 텍스트 (길이에 따라 폰트 크기 자동 맞춤)
+    text_x0 = bar_x0 + badge_w + 28
+    text_max_w = bar_x1 - text_x0 - 28
+    clean_hl = " ".join(str(headline or "").split())
+    hl_font = load_korean_font(50)
+    for fsize in (52, 48, 44, 40, 36):
+        cand_f = load_korean_font(fsize)
+        if draw.textbbox((0, 0), clean_hl, font=cand_f)[2] <= text_max_w:
+            hl_font = cand_f
             break
+    else:
+        hl_font = load_korean_font(34)
 
-        if phase == 0:
-            bg_col = (255, 255, 255, 20)
-            bd_col = (255, 255, 255, 48)
-            num_bg = (accent[0], accent[1], accent[2], 150)
-            txt_col = (220, 230, 245, 225)
-        elif i + 1 == phase:
-            bg_col = (accent[0], accent[1], accent[2], 68)
-            bd_col = (accent[0], accent[1], accent[2], 250)
-            num_bg = (accent[0], accent[1], accent[2], 255)
-            txt_col = (255, 255, 255, 255)
-        elif i + 1 < phase:
-            bg_col = (255, 255, 255, 28)
-            bd_col = (255, 255, 255, 72)
-            num_bg = (85, 108, 140, 220)
-            txt_col = (210, 222, 236, 230)
-        else:
-            bg_col = (0, 0, 0, 52)
-            bd_col = (255, 255, 255, 26)
-            num_bg = (60, 72, 92, 130)
-            txt_col = (135, 148, 170, 165)
-
-        draw.rounded_rectangle([(88, py0), (1076, py1)], radius=16, fill=bg_col, outline=bd_col, width=2)
-        draw.rounded_rectangle([(106, py0 + 20), (160, py0 + 76)], radius=12, fill=num_bg)
-        _draw_centered_text(draw, (106, py0 + 20, 160, py0 + 76), str(i + 1), num_font, (10, 14, 24, 255))
-
-        pt_lines = wrap_text(draw, pt, pt_font, 880)
-        p_text = pt_lines[0] if pt_lines else pt
-        pb2 = draw.textbbox((0, 0), p_text, font=pt_font)
-        draw.text(
-            (182, py0 + (pt_h - (pb2[3] - pb2[1])) // 2 - pb2[1]),
-            p_text,
-            font=pt_font,
-            fill=txt_col,
-        )
-
-    draw.rounded_rectangle([(56, 734), (696, 810)], radius=16, fill=(8, 12, 24, 204), outline=(accent[0], accent[1], accent[2], 140), width=2)
-    wave_lbl = load_korean_font(22)
-    draw.text((714, 758), "VOICE ON AIR", font=wave_lbl, fill=(accent[0], accent[1], accent[2], 245), stroke_width=1, stroke_fill=(0, 0, 0, 200))
-
-    draw.rectangle([(0, 1026), (width, height)], fill=(10, 14, 26, 242))
-    draw.rectangle([(0, 1024), (width, 1027)], fill=(accent[0], accent[1], accent[2], 220))
-    return layer
+    hbb = draw.textbbox((0, 0), clean_hl, font=hl_font)
+    hy = bar_y0 + (bar_y1 - bar_y0 - (hbb[3] - hbb[1])) // 2 - hbb[1]
+    draw.text((text_x0, hy), clean_hl, font=hl_font, fill=(14, 24, 58, 255))
 
 
-def _build_shorts_base_layer(width: int, height: int, hook_text: str, key_point: str) -> Image.Image:
+def _draw_broadcast_subtitle_long(layer: Image.Image, text: str, has_pip_right: bool):
+    """헤드라인 바 바로 위에 뜨는 깔끔한 방송 자막"""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return
+    draw = ImageDraw.Draw(layer)
+    sf = load_korean_font(40)
+    max_w = 1480 if has_pip_right else 1680
+    lines = wrap_text(draw, clean, sf, max_w, stroke_width=2)
+    if len(lines) > 1:
+        sf = load_korean_font(35)
+        lines = wrap_text(draw, clean, sf, max_w, stroke_width=2)[:2]
+
+    line_sizes = []
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=sf, stroke_width=2)
+        line_sizes.append((ln, bb[2] - bb[0], bb[3] - bb[1], bb))
+
+    pad_x, pad_y = 26, 12
+    box_w = max(ls[1] for ls in line_sizes) + pad_x * 2
+    box_h = sum(ls[2] for ls in line_sizes) + max(len(line_sizes) - 1, 0) * 10 + pad_y * 2
+
+    center_x = 860 if has_pip_right else 960
+    x0 = max(54, center_x - box_w // 2)
+    y1 = 910
+    y0 = y1 - box_h
+
+    draw.rounded_rectangle([(x0, y0), (x0 + box_w, y1)], radius=10, fill=(8, 12, 22, 188))
+    cur_y = y0 + pad_y
+    for ln, lw, lh, bb in line_sizes:
+        tx = x0 + (box_w - lw) // 2 - bb[0]
+        draw.text((tx, cur_y - bb[1]), ln, font=sf, fill=(255, 255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0, 230))
+        cur_y += lh + 10
+
+
+def _build_shorts_chrome(width: int, height: int, hook_text: str, category: str) -> Image.Image:
+    """쇼츠용 깔끔한 방송국 스타일 (배경 동영상 극대화)"""
     layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
+    accent = CATEGORY_ACCENTS.get(category, DEFAULT_ACCENT)
 
-    draw.rectangle([(0, 0), (width, 300)], fill=(8, 12, 24, 214))
-    draw.rectangle([(0, 294), (width, 300)], fill=(255, 224, 51, 255))
+    # 상단 방송 헤드라인 배너
+    draw.rectangle([(0, 0), (width, 260)], fill=(10, 16, 30, 210))
+    draw.rectangle([(0, 252), (width, 260)], fill=(255, 224, 51, 255))
 
-    hook_font = load_korean_font(74)
-    hook_lines = wrap_text(draw, hook_text, hook_font, width - 90, stroke_width=4)
-    if len(hook_lines) > 2:
-        hook_font = load_korean_font(60)
-        hook_lines = wrap_text(draw, hook_text, hook_font, width - 90, stroke_width=3)[:3]
+    badge_f = load_korean_font(28)
+    draw.rounded_rectangle([(44, 34), (244, 80)], radius=8, fill=(accent[0], accent[1], accent[2], 255))
+    _draw_centered_text(draw, (44, 34, 244, 80), f"{CHANNEL_NAME} {CHANNEL_SUB}", badge_f, (255, 255, 255, 255))
 
-    hs = [draw.textbbox((0, 0), ln, font=hook_font, stroke_width=4)[3] - draw.textbbox((0, 0), ln, font=hook_font, stroke_width=4)[1] for ln in hook_lines]
-    total_h = sum(hs) + max(len(hook_lines) - 1, 0) * 18
-    cy = 18 + (268 - total_h) // 2
-    for ln, lh in zip(hook_lines, hs):
-        bb = draw.textbbox((0, 0), ln, font=hook_font, stroke_width=4)
+    hook_f = load_korean_font(62)
+    lines = wrap_text(draw, hook_text, hook_f, width - 90, stroke_width=3)
+    if len(lines) > 2:
+        hook_f = load_korean_font(52)
+        lines = wrap_text(draw, hook_text, hook_f, width - 90, stroke_width=3)[:2]
+    cy = 104 if len(lines) == 2 else 132
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=hook_f, stroke_width=3)
         lw = bb[2] - bb[0]
-        draw.text(
-            ((width - lw) // 2 - bb[0], cy - bb[1]),
-            ln,
-            font=hook_font,
-            fill=(255, 224, 51, 255),
-            stroke_width=4,
-            stroke_fill=(0, 0, 0, 255),
-        )
-        cy += lh + 18
+        draw.text(((width - lw) // 2 - bb[0], cy - bb[1]), ln, font=hook_f, fill=(255, 224, 51, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255))
+        cy += (bb[3] - bb[1]) + 14
 
-    draw.rounded_rectangle([(60, 330), (1020, 520)], radius=24, fill=(10, 16, 32, 182), outline=(255, 224, 51, 185), width=3)
-    tag_f = load_korean_font(28)
-    _draw_centered_text(draw, (60, 346, 1020, 396), "▶ 오늘의 핵심 이슈 요약", tag_f, (255, 224, 51, 255))
-    kp_f = load_korean_font(44)
-    kp_lines = wrap_text(draw, key_point, kp_f, 880)[:2]
-    ky = 408 if len(kp_lines) == 2 else 428
-    for ln in kp_lines:
-        _draw_centered_text(draw, (80, ky, 1000, ky + 52), ln, kp_f, (255, 255, 255, 255))
-        ky += 54
-
-    draw.rounded_rectangle([(180, 550), (900, 620)], radius=18, fill=(8, 12, 24, 196), outline=(255, 224, 51, 140), width=2)
-
-    draw.rectangle([(0, 1730), (width, height)], fill=(205, 32, 31, 242))
-    cta_font = load_korean_font(46)
-    _draw_centered_text(
-        draw,
-        (0, 1730, width, height),
-        "▼ 아래 버튼 눌러 풀버전 보기",
-        cta_font,
-        (255, 255, 255, 255),
-        stroke_width=2,
-        stroke_fill=(90, 0, 0, 255),
-    )
+    # 하단 풀버전 안내 얇은 바
+    draw.rectangle([(0, 1780), (width, height)], fill=(195, 28, 32, 235))
+    cta_f = load_korean_font(42)
+    _draw_centered_text(draw, (0, 1780, width, height), "▼ 아래 버튼 눌러 풀버전 보기", cta_f, (255, 255, 255, 255))
     return layer
 
 
-def _draw_subtitle_box(draw: ImageDraw.ImageDraw, mode: str, text: str, width: int):
-    if not text.strip():
+def _draw_shorts_subtitle(layer: Image.Image, text: str, width: int):
+    clean = " ".join(str(text or "").split())
+    if not clean:
         return
-    if mode == "long":
-        box = (56, 836, 1220, 998)
-        draw.rounded_rectangle(box, radius=18, fill=(6, 10, 20, 214), outline=(255, 255, 255, 65), width=2)
+    draw = ImageDraw.Draw(layer)
+    sf = load_korean_font(50)
+    lines = wrap_text(draw, clean, sf, width - 140, stroke_width=3)
+    if len(lines) > 2:
         sf = load_korean_font(42)
-        lines = wrap_text(draw, text, sf, 1090, stroke_width=2)
-        if len(lines) > 2:
-            sf = load_korean_font(34)
-            lines = wrap_text(draw, text, sf, 1090, stroke_width=2)[:2]
-        line_hs = [draw.textbbox((0, 0), ln, font=sf, stroke_width=2)[3] - draw.textbbox((0, 0), ln, font=sf, stroke_width=2)[1] for ln in lines]
-        total_h = sum(line_hs) + max(len(lines) - 1, 0) * 14
-        y = 836 + (162 - total_h) // 2
-        for ln, lh in zip(lines, line_hs):
-            bb = draw.textbbox((0, 0), ln, font=sf, stroke_width=2)
-            draw.text(
-                (96 - bb[0], y - bb[1]),
-                ln,
-                font=sf,
-                fill=(255, 255, 255, 255),
-                stroke_width=2,
-                stroke_fill=(0, 0, 0, 255),
-            )
-            y += lh + 14
-    else:
-        box = (50, 1470, width - 50, 1690)
-        draw.rounded_rectangle(box, radius=22, fill=(6, 10, 20, 220), outline=(255, 224, 51, 150), width=2)
-        sf = load_korean_font(50)
-        lines = wrap_text(draw, text, sf, width - 160, stroke_width=3)
-        if len(lines) > 2:
-            sf = load_korean_font(42)
-            lines = wrap_text(draw, text, sf, width - 160, stroke_width=2)[:3]
-        line_hs = [draw.textbbox((0, 0), ln, font=sf, stroke_width=3)[3] - draw.textbbox((0, 0), ln, font=sf, stroke_width=3)[1] for ln in lines]
-        total_h = sum(line_hs) + max(len(lines) - 1, 0) * 16
-        y = 1470 + (220 - total_h) // 2
-        for ln, lh in zip(lines, line_hs):
-            bb = draw.textbbox((0, 0), ln, font=sf, stroke_width=3)
-            lw = bb[2] - bb[0]
-            draw.text(
-                ((width - lw) // 2 - bb[0], y - bb[1]),
-                ln,
-                font=sf,
-                fill=(255, 255, 255, 255),
-                stroke_width=3,
-                stroke_fill=(0, 0, 0, 255),
-            )
-            y += lh + 16
+        lines = wrap_text(draw, clean, sf, width - 140, stroke_width=2)[:3]
+
+    line_sizes = []
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=sf, stroke_width=3)
+        line_sizes.append((ln, bb[2] - bb[0], bb[3] - bb[1], bb))
+
+    pad_x, pad_y = 30, 18
+    box_w = max(ls[1] for ls in line_sizes) + pad_x * 2
+    box_h = sum(ls[2] for ls in line_sizes) + max(len(line_sizes) - 1, 0) * 14 + pad_y * 2
+    x0 = (width - box_w) // 2
+    y1 = 1740
+    y0 = y1 - box_h
+
+    draw.rounded_rectangle([(x0, y0), (x0 + box_w, y1)], radius=16, fill=(8, 12, 22, 200))
+    cur_y = y0 + pad_y
+    for ln, lw, lh, bb in line_sizes:
+        tx = x0 + (box_w - lw) // 2 - bb[0]
+        draw.text((tx, cur_y - bb[1]), ln, font=sf, fill=(255, 255, 255, 255), stroke_width=3, stroke_fill=(0, 0, 0, 255))
+        cur_y += lh + 14
 
 
 def render_hud_overlay_set(
@@ -1288,64 +1167,70 @@ def render_hud_overlay_set(
     mode: str,
     category: str = "",
     subtitle: str = "",
-    key_points: list[str] | None = None,
-    scene_idx: int = 1,
-    total_scenes: int = 6,
     hook_text: str = "",
-    key_point_short: str = "",
 ) -> dict[tuple[int, bool], str]:
-    char_imgs = {}
-    for is_open, cpath in ((False, closed_png), (True, open_png)):
-        ci = Image.open(cpath).convert("RGBA")
-        bounce = -6 if is_open else 0
-        if mode == "long":
-            ci.thumbnail((650, 830), RESAMPLE)
-            cw, ch = ci.size
-            pos = (max(0, width - cw - 24), max(0, 1026 - ch + bounce))
-        else:
-            ci.thumbnail((760, 760), RESAMPLE)
-            cw, ch = ci.size
-            pos = (max(0, (width - cw) // 2), max(0, 1440 - ch + bounce))
-        char_imgs[is_open] = (ci, pos)
-
-    phase_bases = {}
-    if mode == "long":
-        kps = key_points or []
-        for p in range(4):
-            phase_bases[p] = _build_long_card_layer(
-                width, height, scene_idx, total_scenes, category, subtitle, kps, phase=p
-            )
-    else:
-        phase_bases[0] = _build_shorts_base_layer(width, height, hook_text, key_point_short)
-
     frame_paths = {}
     n_sub = max(len(sub_chunks), 1)
-    for sub_idx, sub_text in enumerate(sub_chunks):
-        if mode == "long":
-            ratio = sub_idx / n_sub
-            if ratio < 0.12:
-                phase = 0
-            elif ratio < 0.42:
-                phase = 1
-            elif ratio < 0.72:
-                phase = 2
-            else:
-                phase = 3
-        else:
-            phase = 0
 
-        sub_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(sub_layer)
-        _draw_subtitle_box(sd, mode, sub_text, width)
-        with_sub = Image.alpha_composite(phase_bases[phase], sub_layer)
+    if mode == "long":
+        # 앵커용 반신 캐릭터 (좌측 배치, 하단 흰색 바 뒤로 자연스럽게 들어감)
+        anchor_chars = {}
+        pip_chars = {}
+        for is_open, cpath in ((False, closed_png), (True, open_png)):
+            bounce = -5 if is_open else 0
+            ci = Image.open(cpath).convert("RGBA")
+            ci.thumbnail((680, 820), RESAMPLE)
+            cw, ch = ci.size
+            anchor_chars[is_open] = (ci, (90, max(0, height - ch + 30 + bounce)))
+            pip_chars[is_open] = _make_circular_pip_avatar(cpath, diameter=232, bounce=bounce)
 
+        # 두 가지 기본 방송 레이어 캐싱
+        anchor_base = {}
+        pip_base = {}
         for is_open in (False, True):
-            ci, pos = char_imgs[is_open]
-            frame = with_sub.copy()
-            frame.alpha_composite(ci, pos)
-            out_path = f"{out_prefix}_hud_{sub_idx}_{1 if is_open else 0}.png"
-            frame.save(out_path, format="PNG", compress_level=1)
-            frame_paths[(sub_idx, is_open)] = out_path
+            # 1) 앵커 모드: 캐릭터 먼저 → 하단 흰색 바를 캐릭터 위로 덮음 (MBC 뉴스데스크 구도)
+            a_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            ci, pos = anchor_chars[is_open]
+            a_layer.alpha_composite(ci, pos)
+            _draw_broadcast_chrome_long(a_layer, category, subtitle, show_source_tag=False, has_pip_right=False)
+            anchor_base[is_open] = a_layer
+
+            # 2) 원형 PiP 모드: 자료화면 100% 개방 + 하단 흰색 바 + 우측 하단 원형 캐릭터
+            p_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            _draw_broadcast_chrome_long(p_layer, category, subtitle, show_source_tag=True, has_pip_right=True)
+            p_layer.alpha_composite(pip_chars[is_open], (width - 248 - 44, height - 248 - 26))
+            pip_base[is_open] = p_layer
+
+        for sub_idx, sub_text in enumerate(sub_chunks):
+            if CHAR_STYLE == "anchor":
+                use_pip = False
+            elif CHAR_STYLE == "pip":
+                use_pip = True
+            else:
+                # auto: 초반 25% 앵커 오프닝 → 이후 자료화면 + 원형 PiP
+                use_pip = (sub_idx / n_sub) >= 0.25
+
+            for is_open in (False, True):
+                frame = (pip_base[is_open] if use_pip else anchor_base[is_open]).copy()
+                _draw_broadcast_subtitle_long(frame, sub_text, has_pip_right=use_pip)
+                out_path = f"{out_prefix}_hud_{sub_idx}_{1 if is_open else 0}.png"
+                frame.save(out_path, format="PNG", compress_level=1)
+                frame_paths[(sub_idx, is_open)] = out_path
+    else:
+        base_chrome = _build_shorts_chrome(width, height, hook_text, category)
+        pip_shorts = {
+            False: _make_circular_pip_avatar(closed_png, diameter=280, bounce=0),
+            True: _make_circular_pip_avatar(open_png, diameter=280, bounce=-5),
+        }
+        for sub_idx, sub_text in enumerate(sub_chunks):
+            for is_open in (False, True):
+                frame = base_chrome.copy()
+                # 쇼츠는 우측 하단(자막 위)에 깔끔한 원형 캐릭터 배치해 배경 동영상 극대화
+                frame.alpha_composite(pip_shorts[is_open], (width - 296 - 36, 1260))
+                _draw_shorts_subtitle(frame, sub_text, width)
+                out_path = f"{out_prefix}_hud_{sub_idx}_{1 if is_open else 0}.png"
+                frame.save(out_path, format="PNG", compress_level=1)
+                frame_paths[(sub_idx, is_open)] = out_path
 
     return frame_paths
 
@@ -1392,12 +1277,6 @@ def _create_chalkboard_bg(width: int, height: int) -> Image.Image:
         cd.line([(470, ry), (630 - (row % 2) * 40, ry)], fill=c_soft, width=3)
 
     cd.ellipse([(325, 138), (445, 212)], outline=(235, 248, 240, 52), width=3)
-    cd.arc([(205, 88), (390, 220)], start=190, end=330, fill=c_soft, width=3)
-
-    for row in range(5):
-        ry = 120 + row * 42
-        cd.line([(1040, ry), (1210 - (row % 3) * 30, ry)], fill=c_soft, width=3)
-
     chalk = chalk.filter(ImageFilter.GaussianBlur(0.8))
     return Image.alpha_composite(bg, chalk)
 
@@ -1458,17 +1337,12 @@ def make_thumbnail(
     img = Image.alpha_composite(img, scrim)
 
     draw = ImageDraw.Draw(img)
-
     left_x = 56
-    max_w_line1 = 1090
-    max_w_line2 = 1020
-
-    f1, sw1, _, h1, bb1 = _fit_single_line(draw, line1_text, max_w=max_w_line1, max_size=118, min_size=64)
-    f2, sw2, _, h2, bb2 = _fit_single_line(draw, line2_text, max_w=max_w_line2, max_size=126, min_size=64)
+    f1, sw1, _, h1, bb1 = _fit_single_line(draw, line1_text, max_w=1090, max_size=118, min_size=64)
+    f2, sw2, _, h2, bb2 = _fit_single_line(draw, line2_text, max_w=1020, max_size=126, min_size=64)
 
     gap = 18
-    bottom_margin = 48
-    y2 = h - bottom_margin - h2
+    y2 = h - 48 - h2
     y1 = y2 - gap - h1
 
     if top_text and top_text.strip():
@@ -1477,42 +1351,24 @@ def make_thumbnail(
         t_clean = top_text.strip()
         tbb = draw.textbbox((0, 0), t_clean, font=tf, stroke_width=tsw)
         ty = max(36, y1 - (tbb[3] - tbb[1]) - 22)
-        draw.text(
-            (left_x + 4 - tbb[0], ty + 4 - tbb[1]),
-            t_clean,
-            font=tf,
-            fill=(0, 0, 0, 190),
-            stroke_width=tsw,
-            stroke_fill=(0, 0, 0, 190),
-        )
-        draw.text(
-            (left_x - tbb[0], ty - tbb[1]),
-            t_clean,
-            font=tf,
-            fill=(235, 245, 240, 255),
-            stroke_width=tsw,
-            stroke_fill=(0, 0, 0, 255),
-        )
+        draw.text((left_x + 4 - tbb[0], ty + 4 - tbb[1]), t_clean, font=tf, fill=(0, 0, 0, 190), stroke_width=tsw, stroke_fill=(0, 0, 0, 190))
+        draw.text((left_x - tbb[0], ty - tbb[1]), t_clean, font=tf, fill=(235, 245, 240, 255), stroke_width=tsw, stroke_fill=(0, 0, 0, 255))
 
-    x1_draw = left_x - bb1[0]
-    y1_draw = y1 - bb1[1]
+    x1_draw, y1_draw = left_x - bb1[0], y1 - bb1[1]
     draw.text((x1_draw + 7, y1_draw + 8), line1_text, font=f1, fill=(0, 0, 0, 210), stroke_width=sw1, stroke_fill=(0, 0, 0, 210))
     draw.text((x1_draw, y1_draw), line1_text, font=f1, fill=(255, 255, 255, 255), stroke_width=sw1, stroke_fill=(0, 0, 0, 255))
 
-    x2_draw = left_x - bb2[0]
-    y2_draw = y2 - bb2[1]
+    x2_draw, y2_draw = left_x - bb2[0], y2 - bb2[1]
     draw.text((x2_draw + 7, y2_draw + 8), line2_text, font=f2, fill=(0, 0, 0, 210), stroke_width=sw2, stroke_fill=(0, 0, 0, 210))
     draw.text((x2_draw, y2_draw), line2_text, font=f2, fill=(255, 224, 27, 255), stroke_width=sw2, stroke_fill=(0, 0, 0, 255))
 
-    bw = 16
-    draw.rectangle([(0, 0), (w - 1, h - 1)], outline=(border_rgb[0], border_rgb[1], border_rgb[2], 255), width=bw)
-
+    draw.rectangle([(0, 0), (w - 1, h - 1)], outline=(border_rgb[0], border_rgb[1], border_rgb[2], 255), width=16)
     img.convert("RGB").save(out_path, format="JPEG", quality=95)
     return out_path
 
 
 # ============================================================
-# 11. 립싱크 + 스톡 배경/HUD 24fps 합성 + BGM 연속 믹싱
+# 11. 립싱크 + 스톡 동영상 배경 24fps 합성 + BGM 선택 믹싱
 # ============================================================
 def compute_mouth_and_sub_segments(
     audio_path: str,
@@ -1548,16 +1404,11 @@ def compute_mouth_and_sub_segments(
         levels.append(-100.0 if db == float("-inf") else db)
 
     active = [v for v in levels if v > -52.0]
-    if active:
-        avg_db = sum(active) / len(active)
-        threshold = max(avg_db - 8.5, -42.0)
-    else:
-        threshold = -35.0
+    threshold = max((sum(active) / len(active)) - 8.5, -42.0) if active else -35.0
 
     segments = []
     cur_key = None
     cur_ms = 0
-
     for i, db in enumerate(levels):
         t_start = i * chunk_ms
         dur_ms = min(chunk_ms, total_ms - t_start)
@@ -1566,14 +1417,12 @@ def compute_mouth_and_sub_segments(
         key = (sub_idx, is_open)
 
         if cur_key is None:
-            cur_key = key
-            cur_ms = dur_ms
+            cur_key, cur_ms = key, dur_ms
         elif key == cur_key:
             cur_ms += dur_ms
         else:
             segments.append((cur_key[0], cur_key[1], cur_ms / 1000.0))
-            cur_key = key
-            cur_ms = dur_ms
+            cur_key, cur_ms = key, dur_ms
 
     if cur_key is not None and cur_ms > 0:
         segments.append((cur_key[0], cur_key[1], cur_ms / 1000.0))
@@ -1592,10 +1441,6 @@ def render_scene_mp4(
     audio_wav: str,
     out_mp4: str,
     concat_txt: str,
-    prog_png: str,
-    mode: str,
-    ticker_png: str | None = None,
-    badge_png: str | None = None,
 ):
     lines = []
     for sub_idx, is_open, dur in segments:
@@ -1611,75 +1456,34 @@ def render_scene_mp4(
     safe_dur = max(audio_dur, 0.1)
     bg_input = ["-stream_loop", "-1", "-i", bg_source] if bg_is_video else ["-loop", "1", "-i", bg_source]
 
-    if mode == "long" and ticker_png and badge_png:
-        filter_complex = (
-            f"[0:v]fps={FPS},format=rgba[bg];"
-            f"[1:v]fps={FPS},format=rgba[hud];"
-            "[bg][hud]overlay=x=0:y=0:eof_action=pass[vbase];"
-            "[2:a]asplit=2[a_wave][a_out];"
-            f"[a_wave]showwaves=s=620x64:mode=cline:rate={FPS}:colors=0xFFE033:scale=sqrt,format=rgba,colorkey=0x000000:0.08:0.05[wave];"
-            "[vbase][wave]overlay=x=66:y=740:eof_action=pass[v1];"
-            "[v1][4:v]overlay=x='W-mod(t*130\\,W+w)':y=1026:eof_action=pass[v2];"
-            "[v2][5:v]overlay=x=0:y=1026:eof_action=pass[v3];"
-            f"[v3][3:v]overlay=x='-w+w*min(1\\,t/{safe_dur:.3f})':y=0:eof_action=pass,format=yuv420p[vout]"
-        )
-        cmd = (
-            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-            + bg_input
-            + [
-                "-f", "concat", "-safe", "0", "-i", concat_txt,
-                "-i", audio_wav,
-                "-loop", "1", "-i", prog_png,
-                "-loop", "1", "-i", ticker_png,
-                "-loop", "1", "-i", badge_png,
-                "-filter_complex", filter_complex,
-                "-map", "[vout]", "-map", "[a_out]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-r", str(FPS), "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                "-t", f"{safe_dur:.3f}",
-                "-movflags", "+faststart",
-                out_mp4,
-            ]
-        )
-    else:
-        filter_complex = (
-            f"[0:v]fps={FPS},format=rgba[bg];"
-            f"[1:v]fps={FPS},format=rgba[hud];"
-            "[bg][hud]overlay=x=0:y=0:eof_action=pass[vbase];"
-            "[2:a]asplit=2[a_wave][a_out];"
-            f"[a_wave]showwaves=s=700x60:mode=cline:rate={FPS}:colors=0xFFE033:scale=sqrt,format=rgba,colorkey=0x000000:0.08:0.05[wave];"
-            "[vbase][wave]overlay=x=190:y=555:eof_action=pass[v1];"
-            f"[v1][3:v]overlay=x='-w+w*min(1\\,t/{safe_dur:.3f})':y=0:eof_action=pass,format=yuv420p[vout]"
-        )
-        cmd = (
-            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-            + bg_input
-            + [
-                "-f", "concat", "-safe", "0", "-i", concat_txt,
-                "-i", audio_wav,
-                "-loop", "1", "-i", prog_png,
-                "-filter_complex", filter_complex,
-                "-map", "[vout]", "-map", "[a_out]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-r", str(FPS), "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                "-t", f"{safe_dur:.3f}",
-                "-movflags", "+faststart",
-                out_mp4,
-            ]
-        )
-
+    filter_complex = (
+        f"[0:v]fps={FPS},format=rgba[bg];"
+        f"[1:v]fps={FPS},format=rgba[hud];"
+        "[bg][hud]overlay=x=0:y=0:eof_action=pass,format=yuv420p[vout]"
+    )
+    cmd = (
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        + bg_input
+        + [
+            "-f", "concat", "-safe", "0", "-i", concat_txt,
+            "-i", audio_wav,
+            "-filter_complex", filter_complex,
+            "-map", "[vout]", "-map", "2:a",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-r", str(FPS), "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-t", f"{safe_dur:.3f}",
+            "-movflags", "+faststart",
+            out_mp4,
+        ]
+    )
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg 장면 렌더링 실패 ({out_mp4}): {res.stderr}")
 
 
 def concat_mp4_files(mp4_list: list[str], out_mp4: str, list_txt: str):
-    lines = []
-    for p in mp4_list:
-        safe = os.path.abspath(p).replace("'", "'\\''")
-        lines.append(f"file '{safe}'")
+    lines = [f"file '{os.path.abspath(p).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in mp4_list]
     with open(list_txt, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -1726,24 +1530,11 @@ def mix_bgm_into_video(in_mp4: str, out_mp4: str, bgm_path: str | None) -> str:
     if res.returncode == 0 and os.path.exists(out_mp4):
         print(f"[BGM 합성 완료] {os.path.basename(out_mp4)}")
         return out_mp4
-
-    filter_compat = (
-        f"[0:a]volume=1.8[voice];"
-        f"[1:a]volume={BGM_VOLUME * 1.8:.3f},afade=t=in:st=0:d=1.2[bgm];"
-        "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-    )
-    cmd[cmd.index(filter_norm)] = filter_compat
-    res2 = subprocess.run(cmd, capture_output=True, text=True)
-    if res2.returncode == 0 and os.path.exists(out_mp4):
-        print(f"[BGM 합성 완료(호환 모드)] {os.path.basename(out_mp4)}")
-        return out_mp4
-
-    print(f"[경고] BGM 합성 건너뜀: {res2.stderr[:200]}")
     return in_mp4
 
 
 # ============================================================
-# 12. 유튜브 비공개 업로드
+# 12. 유튜브 비공개 업로드 및 텔레그램 알림
 # ============================================================
 def build_youtube_client():
     creds = Credentials(
@@ -1778,8 +1569,7 @@ def upload_video_private(
         },
     }
     media = MediaFileUpload(video_path, mimetype="video/mp4", resumable=True)
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = req.execute()
+    response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
     video_id = response["id"]
 
     if thumbnail_path and os.path.exists(thumbnail_path):
@@ -1788,14 +1578,10 @@ def upload_video_private(
             youtube.thumbnails().set(videoId=video_id, media_body=thumb_media).execute()
             print(f"[유튜브] 썸네일 업로드 완료: {video_id}")
         except Exception as e:
-            print(f"[경고] 썸네일 업로드 건너뜀 (채널 인증 여부 확인 필요): {e}")
-
+            print(f"[경고] 썸네일 업로드 건너뜀: {e}")
     return video_id
 
 
-# ============================================================
-# 13. 텔레그램 알림 및 대본 전송
-# ============================================================
 def send_telegram_message(text: str):
     url = _url(("api", "telegram", "org"), f"/bot{TELEGRAM_BOT_TOKEN}/sendMessage")
     payload = {
@@ -1806,7 +1592,7 @@ def send_telegram_message(text: str):
     }
     resp = requests.post(url, json=payload, timeout=30)
     if resp.status_code != 200:
-        print(f"[경고] 텔레그램 메시지 전송 실패 ({resp.status_code}): {resp.text[:300]}")
+        print(f"[경고] 텔레그램 전송 실패 ({resp.status_code}): {resp.text[:300]}")
 
 
 def send_telegram_document(file_path: str, caption: str = ""):
@@ -1824,7 +1610,7 @@ def send_telegram_document(file_path: str, caption: str = ""):
 
 def save_script_txt(pkg: dict, out_path: str) -> str:
     lines = [
-        f"=== {TODAY_STR} 만담 뉴스 대본 (배속 {AUDIO_SPEED}x) ===",
+        f"=== {TODAY_STR} {CHANNEL_NAME} 뉴스 대본 (배속 {AUDIO_SPEED}x) ===",
         f"롱폼 제목: {pkg['title']}",
         f"썸네일: [{pkg['thumbnail_top']}] {pkg['thumbnail_line1']} / {pkg['thumbnail_line2']}",
         "",
@@ -1833,56 +1619,32 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
         lines.extend(
             [
                 f"[장면 {i} - {sc['category']} / {sc['emotion']}] {sc['subtitle']}",
-                "핵심 포인트: " + " | ".join(sc["key_points"]),
                 "스톡 키워드: " + ", ".join(sc["stock_keywords"]),
                 sc["narration"],
                 "",
             ]
         )
     sh = pkg["shorts"]
-    lines.extend(
-        [
-            "=== 쇼츠 대본 ===",
-            f"쇼츠 제목: {sh['title']}",
-            f"후킹 자막: {sh['hook_text']} ({sh['emotion']})",
-            sh["narration"],
-            "",
-        ]
-    )
+    lines.extend(["=== 쇼츠 대본 ===", f"쇼츠 제목: {sh['title']}", sh["narration"], ""])
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return out_path
 
 
 # ============================================================
-# 14. 메인 파이프라인
+# 13. 메인 파이프라인
 # ============================================================
 def main():
-    print(f"=== [{TODAY_STR}] 만담 뉴스 봇 실행 시작 (음성 {AUDIO_SPEED}배속) ===")
+    print(f"=== [{TODAY_STR}] 방송국 스타일 뉴스 봇 실행 (음성 {AUDIO_SPEED}x / 캐릭터 {CHAR_STYLE}) ===")
     resolve_korean_font_path()
-
     bgm_path = find_bgm_path()
-    if bgm_path:
-        print(f"[BGM] 사용 파일: {bgm_path}")
-    else:
-        print("[안내] assets/bgm.mp3 없음 → BGM 없이 진행")
-
-    if PIXABAY_API_KEY:
-        print("[스톡 영상] Pixabay API 활성화")
-    else:
-        print("[안내] PIXABAY_API_KEY 미설정 → 스튜디오 그래픽 배경으로 진행")
+    print(f"[BGM] {bgm_path if bgm_path else '없음 (음성만 출력)'}")
+    print(f"[스톡 영상] {'Pixabay API 활성화' if PIXABAY_API_KEY else '미설정 (스튜디오 배경)'}")
 
     news_data = collect_all_news()
-
     pkg = generate_story_package(news_data)
     script_txt = save_script_txt(pkg, os.path.join(OUTPUT_DIR, f"script_{DATE_TAG}.txt"))
     total_scenes = len(pkg["long_scenes"])
-    print(f"[대본 생성 완료] 롱폼 장면 수: {total_scenes}")
-
-    headlines = build_ticker_headlines(news_data, pkg)
-    ticker_png = os.path.join(OUTPUT_DIR, "ticker_strip.png")
-    badge_png = os.path.join(OUTPUT_DIR, "ticker_badge.png")
-    build_ticker_assets(headlines, ticker_png, badge_png)
 
     # 롱폼 장면별 생성
     long_mp4_parts = []
@@ -1893,7 +1655,7 @@ def main():
         synthesize_tts(sc["narration"], raw_mp3)
         speed_up_audio(raw_mp3, fast_wav, speed=AUDIO_SPEED)
 
-        sub_chunks = split_subtitles(sc["narration"], max_chars=34)
+        sub_chunks = split_subtitles(sc["narration"], max_chars=32)
         segments, audio_dur = compute_mouth_and_sub_segments(fast_wav, sub_chunks, chunk_ms=80)
 
         prefix = os.path.join(OUTPUT_DIR, f"long_{idx}")
@@ -1907,54 +1669,17 @@ def main():
 
         closed_png, open_png = resolve_character_pair(sc["emotion"])
         hud_paths = render_hud_overlay_set(
-            1920,
-            1080,
-            closed_png,
-            open_png,
-            sub_chunks,
-            prefix,
-            mode="long",
-            category=sc["category"],
-            subtitle=sc["subtitle"],
-            key_points=sc["key_points"],
-            scene_idx=idx,
-            total_scenes=total_scenes,
+            1920, 1080, closed_png, open_png, sub_chunks, prefix,
+            mode="long", category=sc["category"], subtitle=sc["subtitle"],
         )
-
-        _, _, _, _, accent = CATEGORY_THEMES.get(sc["category"], DEFAULT_THEME)
-        prog_png = f"{prefix}_prog.png"
-        build_progress_bar_png(1920, 8, accent, prog_png)
 
         scene_mp4 = f"{prefix}.mp4"
-        concat_txt = f"{prefix}_concat.txt"
-        render_scene_mp4(
-            bg_source,
-            bg_is_video,
-            hud_paths,
-            segments,
-            audio_dur,
-            fast_wav,
-            scene_mp4,
-            concat_txt,
-            prog_png,
-            mode="long",
-            ticker_png=ticker_png,
-            badge_png=badge_png,
-        )
+        render_scene_mp4(bg_source, bg_is_video, hud_paths, segments, audio_dur, fast_wav, scene_mp4, f"{prefix}_concat.txt")
         long_mp4_parts.append(scene_mp4)
 
     long_raw_mp4 = os.path.join(OUTPUT_DIR, f"long_raw_{DATE_TAG}.mp4")
-    concat_mp4_files(
-        long_mp4_parts,
-        long_raw_mp4,
-        os.path.join(OUTPUT_DIR, "long_scenes_list.txt"),
-    )
-    long_final_mp4 = mix_bgm_into_video(
-        long_raw_mp4,
-        os.path.join(OUTPUT_DIR, f"long_final_{DATE_TAG}.mp4"),
-        bgm_path,
-    )
-    print(f"[롱폼 완성] {long_final_mp4}")
+    concat_mp4_files(long_mp4_parts, long_raw_mp4, os.path.join(OUTPUT_DIR, "long_scenes_list.txt"))
+    long_final_mp4 = mix_bgm_into_video(long_raw_mp4, os.path.join(OUTPUT_DIR, f"long_final_{DATE_TAG}.mp4"), bgm_path)
 
     # 쇼츠 생성
     sh = pkg["shorts"]
@@ -1964,7 +1689,7 @@ def main():
     synthesize_tts(sh["narration"], sh_raw_mp3)
     speed_up_audio(sh_raw_mp3, sh_fast_wav, speed=AUDIO_SPEED)
 
-    sh_subs = split_subtitles(sh["narration"], max_chars=22)
+    sh_subs = split_subtitles(sh["narration"], max_chars=20)
     sh_segments, sh_dur = compute_mouth_and_sub_segments(sh_fast_wav, sh_subs, chunk_ms=80)
 
     lead_cat = pkg["long_scenes"][0]["category"]
@@ -1979,85 +1704,36 @@ def main():
 
     sh_closed_png, sh_open_png = resolve_character_pair(sh["emotion"])
     sh_huds = render_hud_overlay_set(
-        1080,
-        1920,
-        sh_closed_png,
-        sh_open_png,
-        sh_subs,
-        sh_prefix,
-        mode="shorts",
-        hook_text=sh["hook_text"],
-        key_point_short=sh["key_point"],
+        1080, 1920, sh_closed_png, sh_open_png, sh_subs, sh_prefix,
+        mode="shorts", category=lead_cat, hook_text=sh["hook_text"],
     )
-
-    sh_prog_png = f"{sh_prefix}_prog.png"
-    build_progress_bar_png(1080, 10, (255, 224, 51), sh_prog_png)
 
     sh_raw_mp4 = os.path.join(OUTPUT_DIR, f"shorts_raw_{DATE_TAG}.mp4")
-    render_scene_mp4(
-        sh_bg_source,
-        sh_bg_is_video,
-        sh_huds,
-        sh_segments,
-        sh_dur,
-        sh_fast_wav,
-        sh_raw_mp4,
-        f"{sh_prefix}_concat.txt",
-        sh_prog_png,
-        mode="shorts",
-    )
-    sh_final_mp4 = mix_bgm_into_video(
-        sh_raw_mp4,
-        os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4"),
-        bgm_path,
-    )
-    print(f"[쇼츠 완성] {sh_final_mp4}")
+    render_scene_mp4(sh_bg_source, sh_bg_is_video, sh_huds, sh_segments, sh_dur, sh_fast_wav, sh_raw_mp4, f"{sh_prefix}_concat.txt")
+    sh_final_mp4 = mix_bgm_into_video(sh_raw_mp4, os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4"), bgm_path)
 
-    # 레퍼런스형 칠판 + 붉은 테두리 + 흰색/노란색 2줄 대형 썸네일 생성
     thumb_path = make_thumbnail(
-        pkg["thumbnail_top"],
-        pkg["thumbnail_line1"],
-        pkg["thumbnail_line2"],
+        pkg["thumbnail_top"], pkg["thumbnail_line1"], pkg["thumbnail_line2"],
         os.path.join(OUTPUT_DIR, f"thumbnail_{DATE_TAG}.jpg"),
     )
 
-    # 유튜브 비공개 업로드
     youtube = build_youtube_client()
     long_title = sanitize_youtube_title(pkg["title"])
-    long_id = upload_video_private(
-        youtube,
-        long_final_mp4,
-        long_title,
-        pkg["description"],
-        pkg["tags"],
-        thumbnail_path=thumb_path,
-    )
-    print(f"[유튜브 롱폼 업로드 완료] video_id={long_id}")
+    long_id = upload_video_private(youtube, long_final_mp4, long_title, pkg["description"], pkg["tags"], thumbnail_path=thumb_path)
 
     shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
-    long_watch_url = _url(("youtu", "be"), f"/{long_id}")
-    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {long_watch_url}"
-    shorts_id = upload_video_private(
-        youtube,
-        sh_final_mp4,
-        shorts_title,
-        shorts_desc,
-        list(pkg["tags"]) + ["Shorts"],
-    )
-    print(f"[유튜브 쇼츠 업로드 완료] video_id={shorts_id}")
+    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {_url(('youtu', 'be'), f'/{long_id}')}"
+    shorts_id = upload_video_private(youtube, sh_final_mp4, shorts_title, shorts_desc, list(pkg["tags"]) + ["Shorts"])
 
-    long_studio_url = _url(("studio", "youtube", "com"), f"/video/{long_id}/edit")
-    shorts_studio_url = _url(("studio", "youtube", "com"), f"/video/{shorts_id}/edit")
     msg = (
-        f"<b>[{html.escape(TODAY_STR)}] 만담 뉴스 영상 업로드 완료 (비공개 / {AUDIO_SPEED}배속)</b>\n\n"
+        f"<b>[{html.escape(TODAY_STR)}] {CHANNEL_NAME} 뉴스 업로드 완료 (비공개 / {AUDIO_SPEED}배속)</b>\n\n"
         f"<b>롱폼:</b> {html.escape(long_title)}\n"
-        f"검수 링크: {long_studio_url}\n\n"
+        f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{long_id}/edit')}\n\n"
         f"<b>쇼츠:</b> {html.escape(shorts_title)}\n"
-        f"검수 링크: {shorts_studio_url}\n\n"
-        "확인 후 YouTube Studio에서 쇼츠의 '관련 동영상'을 롱폼으로 연결하고 공개 전환하세요."
+        f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{shorts_id}/edit')}"
     )
     send_telegram_message(msg)
-    send_telegram_document(script_txt, caption=f"{TODAY_STR} 만담 뉴스 대본 ({AUDIO_SPEED}배속)")
+    send_telegram_document(script_txt, caption=f"{TODAY_STR} {CHANNEL_NAME} 대본 ({AUDIO_SPEED}배속)")
     print("=== 전체 파이프라인 완료 ===")
 
 
