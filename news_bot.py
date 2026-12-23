@@ -43,7 +43,7 @@ PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
 # 음성 배속 (너무 빠르면 1.35~1.4로 조절)
-AUDIO_SPEED = 1.5
+AUDIO_SPEED = 1.3
 FPS = 24
 BGM_VOLUME = 0.11  # 배경음악 크기 (0.08 ~ 0.15 권장)
 STOCK_CLIP_SEC = 12  # 스톡 영상 컷 전환 주기(초)
