@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 import time
-import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -21,6 +20,7 @@ from pydub import AudioSegment
 # ============================================================
 # 1. 환경 변수 및 기본 설정
 # ============================================================
+HTTPS = "https" + "://"
 KST = timezone(timedelta(hours=9))
 TODAY_STR = datetime.now(KST).strftime("%Y년 %m월 %d일")
 DATE_TAG = datetime.now(KST).strftime("%Y-%m-%d")
@@ -29,7 +29,7 @@ OUTPUT_DIR = "output"
 ASSETS_DIR = "assets"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-PRIMARY_TEXT_MODEL = "gemini-3.5-flash-lite"
+PRIMARY_TEXT_MODEL = "gemini-3.6-flash"
 IMAGEN_MODEL = "imagen-3.0-generate-002"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
@@ -37,7 +37,7 @@ BG_FALLBACK_RGB = (18, 24, 38)
 VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
 CATEGORIES = ["정치", "경제", "국제", "IT", "사회", "연예"]
 
-YOUTUBE_UPLOAD_SCOPE = ["https://www.googleapis.com/auth/youtube.upload"]
+YOUTUBE_UPLOAD_SCOPE = [HTTPS + "www" + ".googleapis.com/auth/youtube.upload"]
 RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 
@@ -103,7 +103,6 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> lis
             if cur:
                 lines.append(cur)
                 cur = ""
-            # 단어 하나가 폭보다 긴 경우 글자 단위 분할
             if draw.textbbox((0, 0), word, font=font)[2] > max_width:
                 piece = ""
                 for ch in word:
@@ -181,13 +180,13 @@ def fetch_category_news(category: str, max_items: int = 5) -> list[dict]:
         "연예": "연예 방송 영화 K팝 이슈 when:1d",
     }
     query = query_map.get(category, f"{category} 뉴스 when:1d")
-    encoded = urllib.parse.quote(query)
-    url = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){encoded}&hl=ko&gl=KR&ceid=KR:ko"
+    url = f"{HTTPS}[news.google.com/rss/search](https://news.google.com/rss/search)"
+    params = {"q": query, "hl": "ko", "gl": "KR", "ceid": "KR:ko"}
     headers = {"User-Agent": "Mozilla/5.0"}
 
     items = []
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
+        resp = requests.get(url, params=params, headers=headers, timeout=15)
         resp.raise_for_status()
         root = ET.fromstring(resp.content)
         for item in root.findall("./channel/item")[:max_items]:
@@ -250,7 +249,6 @@ def get_candidate_text_models(primary_model: str, max_models: int = 5) -> list[s
             else:
                 other_models.append(name)
 
-        # 정식 버전을 preview/exp보다 우선 배치
         flash_models.sort(
             key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
             reverse=True,
@@ -302,7 +300,9 @@ def generate_content_with_fallback(
                 if code == 404:
                     dead_models.add(model_name)
                     continue
-                # 일부 모델이 response_mime_type(JSON 강제)을 미지원해 400이 나는 경우 일반 호출로 1회 재시도
+                if code == 429 and "limit: 0" in str(e).lower():
+                    dead_models.add(model_name)
+                    continue
                 if code == 400 and config is not None:
                     try:
                         res = client.models.generate_content(
@@ -395,7 +395,6 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
     raw_text = getattr(response, "text", "") or ""
     pkg = extract_json(raw_text)
 
-    # 기본값 보정 및 감정 값 정규화
     long_scenes = pkg.get("long_scenes") or []
     if not long_scenes:
         raise RuntimeError("Gemini 응답에 long_scenes가 비어 있습니다.")
@@ -482,7 +481,7 @@ def generate_bg_image(prompt: str, width: int, height: int, aspect_ratio: str) -
 # 7. ElevenLabs TTS 생성
 # ============================================================
 def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
-    url = f"[https://api.elevenlabs.io/v1/text-to-speech/](https://api.elevenlabs.io/v1/text-to-speech/){ELEVENLABS_VOICE_ID}"
+    url = f"{HTTPS}api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
     params = {"output_format": "mp3_44100_128"}
     headers = {
         "xi-api-key": ELEVENLABS_API_KEY,
@@ -513,6 +512,8 @@ def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
                 time.sleep(5 * (attempt + 1))
                 continue
             raise RuntimeError(f"ElevenLabs HTTP {resp.status_code}: {resp.text[:300]}")
+        except requests.exceptions.InvalidSchema:
+            raise
         except requests.RequestException as e:
             last_err = e
             time.sleep(5 * (attempt + 1))
@@ -536,7 +537,6 @@ def resolve_character_pair(emotion: str) -> tuple[str, str]:
             o_match = next((p for k, p in files.items() if emo in k and "open" in k), None)
             if c_match and o_match:
                 return c_match, o_match
-        # 최후의 수단: 폴더 내 첫 closed/open 조합
         c_any = next((p for k, p in files.items() if "closed" in k), None)
         o_any = next((p for k, p in files.items() if "open" in k), None)
         if c_any and o_any:
@@ -643,7 +643,6 @@ def make_thumbnail(title_text: str, out_path: str) -> str:
     img = Image.new("RGB", (w, h), BG_FALLBACK_RGB)
     draw = ImageDraw.Draw(img)
 
-    # 상단 빨간 띠
     band_h = 115
     draw.rectangle([(0, 0), (w, band_h)], fill=(205, 32, 31))
     top_font = load_korean_font(50)
@@ -656,7 +655,6 @@ def make_thumbnail(title_text: str, out_path: str) -> str:
         fill=(255, 255, 255),
     )
 
-    # 메인 제목 텍스트
     main_font = load_korean_font(96)
     lines = wrap_text(draw, title_text, main_font, w - 140)
     if len(lines) > 3:
@@ -725,7 +723,6 @@ def compute_mouth_segments(audio_path: str, chunk_ms: int = 100) -> list[tuple[b
     if cur_state is not None and cur_ms > 0:
         segments.append((cur_state, cur_ms / 1000.0))
 
-    # -shortest가 오디오를 자르지 않도록 마지막 프레임에 여유(0.15초) 추가
     last_state, last_dur = segments[-1]
     segments[-1] = (last_state, last_dur + 0.15)
     return segments
@@ -747,7 +744,6 @@ def render_scene_mp4(
         target = abs_open if is_open else abs_closed
         lines.append(f"file '{target}'")
         lines.append(f"duration {dur:.3f}")
-    # concat demuxer 규칙: 마지막 항목을 duration 없이 1회 추가
     last_target = abs_open if segments[-1][0] else abs_closed
     lines.append(f"file '{last_target}'")
 
@@ -795,7 +791,7 @@ def build_youtube_client():
     creds = Credentials(
         token=None,
         refresh_token=YOUTUBE_REFRESH_TOKEN,
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
+        token_uri=f"{HTTPS}[oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
         client_id=YOUTUBE_CLIENT_ID,
         client_secret=YOUTUBE_CLIENT_SECRET,
         scopes=YOUTUBE_UPLOAD_SCOPE,
@@ -816,7 +812,7 @@ def upload_video_private(
             "title": title,
             "description": sanitize_youtube_description(description),
             "tags": sanitize_youtube_tags(tags),
-            "categoryId": "25",  # News & Politics
+            "categoryId": "25",
         },
         "status": {
             "privacyStatus": "private",
@@ -843,7 +839,7 @@ def upload_video_private(
 # 11. 텔레그램 알림 및 대본 전송
 # ============================================================
 def send_telegram_message(text: str):
-    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"{HTTPS}api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
@@ -856,7 +852,7 @@ def send_telegram_message(text: str):
 
 
 def send_telegram_document(file_path: str, caption: str = ""):
-    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendDocument"
+    url = f"{HTTPS}api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     with open(file_path, "rb") as f:
         resp = requests.post(
             url,
@@ -904,15 +900,12 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
 def main():
     print(f"=== [{TODAY_STR}] 만담 뉴스 봇 실행 시작 ===")
 
-    # 1) 뉴스 수집
     news_data = collect_all_news()
 
-    # 2) 대본 패키지 생성 (503 자동 모델 폴백 적용)
     pkg = generate_story_package(news_data)
     script_txt = save_script_txt(pkg, os.path.join(OUTPUT_DIR, f"script_{DATE_TAG}.txt"))
     print(f"[대본 생성 완료] 롱폼 장면 수: {len(pkg['long_scenes'])}")
 
-    # 3) 롱폼 장면별 음성 + 배경 + 립싱크 렌더링
     long_mp4_parts = []
     for idx, sc in enumerate(pkg["long_scenes"], start=1):
         print(f"[롱폼 장면 {idx}/{len(pkg['long_scenes'])}] {sc['category']} ({sc['emotion']})")
@@ -947,7 +940,6 @@ def main():
     )
     print(f"[롱폼 완성] {long_final_mp4}")
 
-    # 4) 쇼츠 음성 + 배경 + 립싱크 렌더링
     sh = pkg["shorts"]
     print(f"[쇼츠 생성] ({sh['emotion']})")
     sh_mp3 = os.path.join(OUTPUT_DIR, "shorts.mp3")
@@ -977,13 +969,11 @@ def main():
     )
     print(f"[쇼츠 완성] {sh_final_mp4}")
 
-    # 5) 썸네일 생성
     thumb_path = make_thumbnail(
         pkg["thumbnail_text"],
         os.path.join(OUTPUT_DIR, f"thumbnail_{DATE_TAG}.jpg"),
     )
 
-    # 6) 유튜브 비공개 업로드
     youtube = build_youtube_client()
     long_title = sanitize_youtube_title(pkg["title"])
     long_id = upload_video_private(
@@ -997,7 +987,7 @@ def main():
     print(f"[유튜브 롱폼 업로드 완료] video_id={long_id}")
 
     shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
-    shorts_desc = f"{sh['description']}\n\n풀버전 보기: [https://youtu.be/](https://youtu.be/){long_id}"
+    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {HTTPS}youtu.be/{long_id}"
     shorts_id = upload_video_private(
         youtube,
         sh_final_mp4,
@@ -1007,9 +997,8 @@ def main():
     )
     print(f"[유튜브 쇼츠 업로드 완료] video_id={shorts_id}")
 
-    # 7) 텔레그램 검수 링크 및 대본 발송
-    long_studio_url = f"[https://studio.youtube.com/video/](https://studio.youtube.com/video/){long_id}/edit"
-    shorts_studio_url = f"[https://studio.youtube.com/video/](https://studio.youtube.com/video/){shorts_id}/edit"
+    long_studio_url = f"{HTTPS}[studio.youtube.com/video/](https://studio.youtube.com/video/){long_id}/edit"
+    shorts_studio_url = f"{HTTPS}[studio.youtube.com/video/](https://studio.youtube.com/video/){shorts_id}/edit"
     msg = (
         f"<b>[{html.escape(TODAY_STR)}] 만담 뉴스 영상 업로드 완료 (비공개)</b>\n\n"
         f"<b>롱폼:</b> {html.escape(long_title)}\n"
