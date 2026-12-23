@@ -4,55 +4,67 @@ import requests
 from datetime import datetime, timedelta, timezone
 from google import genai
 
-# 1. 환경변수 로드 (GitHub Secrets에 등록)
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# 2. 수집할 RSS 피드 목록 (경제/IT/종합 주요 뉴스)
+# 정치·국제·경제·IT/과학·사회 5대 분야 RSS
 RSS_FEEDS = {
+    "정치": "https://www.yna.co.kr/rss/politics.xml",
     "경제": "https://www.yna.co.kr/rss/economy.xml",
+    "국제": "https://www.yna.co.kr/rss/international.xml",
     "IT/과학": "https://www.yna.co.kr/rss/industry.xml",
-    "사회/종합": "https://www.yna.co.kr/rss/news.xml",
+    "사회": "https://www.yna.co.kr/rss/society.xml",
 }
 
-def fetch_yesterday_news(max_per_category=10):
+def fetch_yesterday_news(max_per_category=12):
     collected = []
     for category, url in RSS_FEEDS.items():
         feed = feedparser.parse(url)
         collected.append(f"\n### [{category}]")
         for entry in feed.entries[:max_per_category]:
             title = entry.get("title", "").strip()
-            summary = entry.get("summary", "").strip()[:200]
-            collected.append(f"- {title}: {summary}")
+            summary = entry.get("summary", "").strip()[:600]
+            if title:
+                collected.append(f"- {title}\n  내용: {summary}")
     return "\n".join(collected)
 
 def generate_script(news_text):
     today_str = datetime.now(timezone(timedelta(hours=9))).strftime("%Y년 %m월 %d일")
     
     prompt = f"""
-너는 {today_str} 아침, 전날 있었던 주요 뉴스를 아이들도 쏙쏙 이해할 수 있게 재밌고 쉽게 들려주는 '10분 유튜브 뉴스 스토리텔러'야.
+너는 {today_str} 아침, 전날 있었던 주요 뉴스를 아이들도 쏙쏙 이해할 수 있게 재밌고 쉽게, 하지만 **뉴스의 팩트·수치·배경·속뜻을 날카롭게 파헤쳐** 들려주는 '10분 유튜브 뉴스 스토리텔러'야.
 
-[말투 및 스타일 규칙 - 절대 준수]
-1. 옆에 앉은 친구에게 썰을 풀듯 친근하고 리듬감 있는 존댓말 구어체로 써라.
-2. 한 문장은 짧게 끊어 치고, "[0:00]", "[0:05]" 같은 타임스탬프는 생략하고 대사만 자연스럽게 작성해라.
-3. "어느 정도냐고요?", "그런데 말입니다.", "솔직히 알 바 아니지 않습니까?", "잠깐! 벌써 머리가 지끈거리시죠?" 같은 추임새와 시청자 속마음 대변을 적극 활용해라.
-4. 어려운 경제·IT·시사 용어는 반드시 초등학생도 무릎을 탁 칠 만한 '일상 비유'로 바꿔서 설명해라.
-5. "첫째, 둘째" 같은 교과서식 나열이나 뉴스 앵커 말투("~로 밝혀졌습니다", "~할 전망입니다")는 금지.
+[핵심 뉴스 선정 규칙]
+1. 아래 5개 분야(정치, 경제, 국제, IT/과학, 사회)에서 **가장 파급력이 큰 핵심 뉴스 4건**을 골라라. (반드시 **정치 뉴스 1건 이상, 경제/국제 뉴스 1건 이상**을 포함할 것)
+2. 나머지 눈여겨볼 이슈 **4건**은 단신 브리핑으로 구성해라.
 
-[10분 방송 구성 (전체 약 3,500~4,000자 분량)]
-- 오프닝 (약 30초): 어제 뉴스 중 가장 충격적이거나 흥미로운 한 줄로 강하게 후킹.
-- 핵심 뉴스 3건 (약 7분): 수집된 뉴스 중 가장 파급력이 큰 경제/IT/사회 뉴스 3개를 골라 [한 줄 요약 → 시청자 의문 대변 → 일상 비유로 쉽게 설명 → 우리 삶/지갑에 미치는 영향] 순서로 전개.
-- 단신 브리핑 3건 (약 1분 30초): 알아두면 똑똑해 보이는 나머지 이슈 3개를 가볍게 짚어주기.
-- 클로징 (약 30초): 오늘을 시작하는 따뜻한 한 줄 인사와 여운 남기는 마무리.
+[내용 밀도 및 팩트 규칙 - 절대 준수]
+1. 알맹이 없는 감상문이나 비유만 늘려놓고 내용을 비우지 마라.
+2. 각 핵심 뉴스마다 **구체적인 인물명, 기관명, 금액/비율(수치), 사건의 배경, 현재 진행 상황, 앞으로의 쟁점**을 기사에 나온 그대로 정확히 담아라.
+3. 전체 분량은 **공백 포함 4,500자 ~ 5,500자**로 넉넉하고 풍성하게 작성해라.
 
-[어제 주요 뉴스 목록]
+[말투 및 스토리텔링 스타일 규칙 - '구운몽 해설' 톤 완벽 적용]
+1. **겉뜻 vs 속뜻 분석**: 단순히 "누가 뭘 했다"가 아니라, "겉으로 보기엔 그냥 ~한 얘기 같죠? 그런데 솔직히 이상하지 않습니까? 그 속에 숨겨진 진짜 의도(속뜻)를 보면..." 식으로 뉴스의 이면을 추적하듯 풀어라.
+2. **시청자 속마음 대변 & 리듬감**: 짧은 문장으로 끊어 치고, "솔직히 엥 싶죠?", "그게 그렇게 충격적인가?", "어때요? 깔끔하죠?", "그런데 말이죠.", "바로 여기가 소름 돋는 포인트입니다." 같은 구어체 추임새를 자연스럽게 섞어라.
+3. **타임라인 촌철살인 요약**: 복잡한 갈등이나 정치 싸움은 짧고 경쾌한 대화체로 한 번 압축해 줘라.
+   (예: "A가 '이거 이상한데요?' 하니까 B가 '뭐? 너 유배.' 한 거죠. 어때요? 깔끔하죠?")
+4. **기발한 현대적·일상적 비유**: 어려운 정치·경제·IT 개념은 **'댓글 밑에 대댓글 밑에 대대댓글'**, **'유통기한 지난 간판'**, **'초기화 버튼'** 같은 초등학생도 단번에 이해하는 비유로 팩트 설명 뒤에 붙여라.
+5. **절대 금지**: "[0:00]" 같은 타임스탬프, "첫째, 둘째" 교과서식 나열, 뉴스 앵커 말투("~로 밝혀졌습니다", "~할 전망입니다")는 절대 쓰지 마라.
+
+[구성 순서]
+- **오프닝**: 어제 뉴스 중 가장 통념을 깨거나 충격적인 이슈 2가지를 던지며 강하게 후킹.
+- **핵심 뉴스 4건 (정치 포함)**: [표면적 요약(겉뜻) → 타임라인 압축 & 구체적 수치/팩트 → 시청자 의문 대변("솔직히 엥 싶죠?") → 진짜 의도/배경 파헤치기(속뜻) → 일상 비유로 쉽게 정리 → 오늘날 우리 삶/지갑에 미치는 영향]
+- **단신 브리핑 4건**: 핵심 팩트와 숨은 의미 위주로 짧고 굵게 정리.
+- **클로징**: "이건 남의 얘기가 아닙니다. 지금 우리 현실에서도 똑같이 일어나고 있죠." 같은 묵직하고 여운 남기는 한 줄로 마무리.
+
+[수집된 전날 주요 뉴스 목록]
 {news_text}
 """
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model="gemini-2.5-flash",
         contents=prompt,
     )
     return response.text
@@ -62,15 +74,16 @@ def send_script_to_telegram(script_text):
     with open(today_file, "w", encoding="utf-8") as f:
         f.write(script_text)
 
-    # 텔레그램은 일반 메시지가 4096자 제한이 있으므로 파일(.txt)로 전송하는 것이 안전함
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     with open(today_file, "rb") as f:
         files = {"document": f}
         data = {
             "chat_id": TELEGRAM_CHAT_ID,
-            "caption": f"📰 {today_file[:8]} 아침 10분 뉴스 대본이 도착했습니다! (원효 스타일)"
+            "caption": f"📰 {today_file[:8]} 아침 10분 뉴스 대본 (구운몽 스타일·겉뜻/속뜻 강화판)"
         }
         res = requests.post(url, data=data, files=files)
+        if not res.ok:
+            print("텔레그램 오류 상세:", res.status_code, res.text)
         res.raise_for_status()
 
 if __name__ == "__main__":
