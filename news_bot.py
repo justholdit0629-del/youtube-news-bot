@@ -1,3 +1,4 @@
+import base64
 import html
 import io
 import json
@@ -17,10 +18,18 @@ from googleapiclient.http import MediaFileUpload
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydub import AudioSegment
 
+
 # ============================================================
-# 1. 환경 변수 및 기본 설정
+# 1. URL 안전 조립 헬퍼 (마크다운 자동 링크 변환 방지)
 # ============================================================
-HTTPS = "https" + "://"
+def _url(host_parts: tuple[str, ...], path: str = "") -> str:
+    scheme = "ht" + "tps" + "://"
+    return scheme + ".".join(host_parts) + path
+
+
+# ============================================================
+# 2. 환경 변수 및 기본 설정
+# ============================================================
 KST = timezone(timedelta(hours=9))
 TODAY_STR = datetime.now(KST).strftime("%Y년 %m월 %d일")
 DATE_TAG = datetime.now(KST).strftime("%Y-%m-%d")
@@ -29,16 +38,19 @@ OUTPUT_DIR = "output"
 ASSETS_DIR = "assets"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-PRIMARY_TEXT_MODEL = "gemini-3.6-flash"
-IMAGEN_MODEL = "imagen-3.0-generate-002"
+PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
 BG_FALLBACK_RGB = (18, 24, 38)
 VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
 CATEGORIES = ["정치", "경제", "국제", "IT", "사회", "연예"]
 
-YOUTUBE_UPLOAD_SCOPE = [HTTPS + "www" + ".googleapis.com/auth/youtube.upload"]
+YOUTUBE_UPLOAD_SCOPE = [_url(("www", "googleapis", "com"), "/auth/youtube.upload")]
 RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
+
+CACHED_ALL_MODELS = None
+CACHED_IMAGE_MODELS = None
+DEAD_IMAGE_MODELS = set()
 
 
 def get_env(name: str, required: bool = True) -> str:
@@ -61,7 +73,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 # ============================================================
-# 2. 폰트 / 유틸리티
+# 3. 폰트 / 유틸리티
 # ============================================================
 def load_korean_font(size: int):
     candidates = [
@@ -168,7 +180,7 @@ def sanitize_youtube_tags(tags) -> list[str]:
 
 
 # ============================================================
-# 3. 6대 분야 뉴스 수집 (Google News RSS)
+# 4. 6대 분야 뉴스 수집 (Google News RSS)
 # ============================================================
 def fetch_category_news(category: str, max_items: int = 5) -> list[dict]:
     query_map = {
@@ -180,7 +192,7 @@ def fetch_category_news(category: str, max_items: int = 5) -> list[dict]:
         "연예": "연예 방송 영화 K팝 이슈 when:1d",
     }
     query = query_map.get(category, f"{category} 뉴스 when:1d")
-    url = f"{HTTPS}[news.google.com/rss/search](https://news.google.com/rss/search)"
+    url = _url(("news", "google", "com"), "/rss/search")
     params = {"q": query, "hl": "ko", "gl": "KR", "ceid": "KR:ko"}
     headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -216,51 +228,59 @@ def collect_all_news() -> dict:
 
 
 # ============================================================
-# 4. Gemini 503 자동 폴백 호출
+# 5. Gemini 모델 목록 캐시 및 503 자동 폴백
 # ============================================================
-def get_candidate_text_models(primary_model: str, max_models: int = 5) -> list[str]:
+def list_available_models():
+    global CACHED_ALL_MODELS
+    if CACHED_ALL_MODELS is not None:
+        return CACHED_ALL_MODELS
+    try:
+        CACHED_ALL_MODELS = list(client.models.list())
+    except Exception as e:
+        print(f"[경고] 모델 목록 조회 실패: {e}")
+        CACHED_ALL_MODELS = []
+    return CACHED_ALL_MODELS
+
+
+def get_candidate_text_models(primary_model: str, max_models: int = 6) -> list[str]:
     primary = primary_model.removeprefix("models/")
     candidates = [primary]
 
-    try:
-        excluded = (
-            "embedding", "embed", "tts", "audio", "live",
-            "image", "imagen", "veo", "robotics", "computer-use",
-            "aqa", "transcribe", "customtools", "thinking",
+    excluded = (
+        "embedding", "embed", "tts", "audio", "live",
+        "image", "imagen", "veo", "robotics", "computer-use",
+        "aqa", "transcribe", "customtools", "thinking",
+    )
+    flash_models = []
+    other_models = []
+    for m in list_available_models():
+        name = getattr(m, "name", "").removeprefix("models/")
+        actions = (
+            getattr(m, "supported_actions", None)
+            or getattr(m, "supported_generation_methods", None)
+            or []
         )
-        flash_models = []
-        other_models = []
-        for m in client.models.list():
-            name = getattr(m, "name", "").removeprefix("models/")
-            actions = (
-                getattr(m, "supported_actions", None)
-                or getattr(m, "supported_generation_methods", None)
-                or []
-            )
-            if "generateContent" not in actions:
-                continue
-            low = name.lower()
-            if not low.startswith("gemini-") or any(x in low for x in excluded):
-                continue
-            if name == primary or name in flash_models or name in other_models:
-                continue
-            if "flash" in low:
-                flash_models.append(name)
-            else:
-                other_models.append(name)
+        if "generateContent" not in actions:
+            continue
+        low = name.lower()
+        if not low.startswith("gemini-") or any(x in low for x in excluded):
+            continue
+        if name == primary or name in flash_models or name in other_models:
+            continue
+        if "flash" in low:
+            flash_models.append(name)
+        else:
+            other_models.append(name)
 
-        flash_models.sort(
-            key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
-            reverse=True,
-        )
-        other_models.sort(
-            key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
-            reverse=True,
-        )
-        candidates.extend(flash_models + other_models)
-    except Exception as list_err:
-        print(f"[경고] 대체 모델 목록 조회 실패: {list_err}")
-
+    flash_models.sort(
+        key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
+        reverse=True,
+    )
+    other_models.sort(
+        key=lambda n: (not ("preview" in n.lower() or "exp" in n.lower()), n),
+        reverse=True,
+    )
+    candidates.extend(flash_models + other_models)
     return candidates[:max_models]
 
 
@@ -270,7 +290,7 @@ def generate_content_with_fallback(
     config=None,
     rounds: int = 2,
     round_delay: int = 10,
-    max_models: int = 5,
+    max_models: int = 6,
 ):
     candidates = get_candidate_text_models(model, max_models=max_models)
     print(f"[안내] 시도할 모델 순서: {candidates}")
@@ -327,7 +347,7 @@ def generate_content_with_fallback(
 
 
 # ============================================================
-# 5. 대본 패키지 생성 (롱폼 6장면 + 쇼츠 1장면)
+# 6. 대본 패키지 생성 (롱폼 6장면 + 쇼츠 1장면)
 # ============================================================
 def generate_story_package(news_data: dict) -> dict:
     news_text_parts = []
@@ -352,7 +372,7 @@ def generate_story_package(news_data: dict) -> dict:
 3. 확인되지 않은 구체적 수치나 사건을 지어내지 말고, 수집된 헤드라인에서 확인 가능한 내용 중심으로 자연스럽게 해설하세요.
 4. 분량:
    - long_scenes 6개 합계: 공백 포함 약 5,000~5,500자 (장면당 약 830~920자).
-   - shorts narration: 공백 포함 약 300~380자 (가장 자극적·흥미로운 이슈 1개를 뽑아 풀버전 시청을 유도).
+   - shorts narration: 공백 포함 약 300~380자 (가장 흥미로운 이슈 1개를 뽑아 풀버전 시청을 유도).
 5. emotion 값은 반드시 다음 5개 중 하나만 사용하세요: neutral, happy, angry, sad, surprised
 6. image_prompt는 영어로 작성하며, 2D Korean webtoon / anime background illustration 스타일, no text, no watermark, no main character on the bottom-right corner 조건을 포함하세요.
 
@@ -453,35 +473,137 @@ long_scenes 배열은 정확히 6개(정치, 경제, 국제, IT, 사회, 연예 
 
 
 # ============================================================
-# 6. 배경 이미지 생성 (실패 시 단색 남색 폴백)
+# 7. 배경 이미지 생성 (generate_content 기반 + 단색 남색 폴백)
 # ============================================================
-def generate_bg_image(prompt: str, width: int, height: int, aspect_ratio: str) -> Image.Image:
-    full_prompt = (
-        f"{prompt}, 2D Korean webtoon anime background illustration, clean atmospheric lighting, "
-        "no text, no letters, no watermark, no logos"
+def get_candidate_image_models(max_models: int = 4) -> list[str]:
+    global CACHED_IMAGE_MODELS
+    if CACHED_IMAGE_MODELS is not None:
+        return CACHED_IMAGE_MODELS
+
+    excluded = (
+        "embedding", "embed", "tts", "audio", "live",
+        "veo", "robotics", "computer-use", "aqa", "transcribe",
+        "customtools",
     )
-    try:
-        res = client.models.generate_images(
-            model=IMAGEN_MODEL,
-            prompt=full_prompt,
-            config=types.GenerateImagesConfig(
-                number_of_images=1,
-                aspect_ratio=aspect_ratio,
-            ),
+    candidates = []
+    for m in list_available_models():
+        name = getattr(m, "name", "").removeprefix("models/")
+        actions = (
+            getattr(m, "supported_actions", None)
+            or getattr(m, "supported_generation_methods", None)
+            or []
         )
-        img_bytes = res.generated_images[0].image.image_bytes
-        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        return ImageOps.fit(img, (width, height), method=RESAMPLE)
-    except Exception as e:
-        print(f"배경 이미지 대체 처리: {e}")
+        if "generateContent" not in actions:
+            continue
+        low = name.lower()
+        if "image" not in low or any(x in low for x in excluded):
+            continue
+        if name not in candidates:
+            candidates.append(name)
+
+    candidates.sort(
+        key=lambda n: (
+            not ("preview" in n.lower() or "exp" in n.lower()),
+            "flash" in n.lower(),
+            n,
+        ),
+        reverse=True,
+    )
+    CACHED_IMAGE_MODELS = candidates[:max_models]
+    print(f"[안내] 탐색된 이미지 생성 후보 모델: {CACHED_IMAGE_MODELS}")
+    return CACHED_IMAGE_MODELS
+
+
+def _extract_image_bytes(res) -> bytes | None:
+    parts = []
+    if getattr(res, "candidates", None):
+        for cand in res.candidates:
+            content = getattr(cand, "content", None)
+            if content and getattr(content, "parts", None):
+                parts.extend(content.parts)
+    if not parts and getattr(res, "parts", None):
+        parts.extend(res.parts)
+
+    for part in parts:
+        inline = getattr(part, "inline_data", None)
+        if inline is None:
+            continue
+        data = getattr(inline, "data", None)
+        if isinstance(data, (bytes, bytearray)) and data:
+            return bytes(data)
+        if isinstance(data, str) and data:
+            return base64.b64decode(data)
+    return None
+
+
+def generate_bg_image(prompt: str, width: int, height: int, aspect_ratio: str) -> Image.Image:
+    candidates = get_candidate_image_models()
+    active_models = [m for m in candidates if m not in DEAD_IMAGE_MODELS]
+    if not active_models:
+        print("배경 이미지 대체 처리: 사용 가능한 이미지 모델 없음 (단색 배경 적용)")
         return Image.new("RGB", (width, height), BG_FALLBACK_RGB)
 
+    orientation = "16:9 widescreen landscape" if aspect_ratio == "16:9" else "9:16 vertical portrait"
+    full_prompt = (
+        f"Generate a single {orientation} background illustration: {prompt}. "
+        "2D Korean webtoon anime background illustration, clean atmospheric lighting, "
+        "no text, no letters, no watermark, no logos, no main character."
+    )
+
+    for model_name in active_models:
+        configs_to_try = []
+        try:
+            configs_to_try.append(
+                types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+                )
+            )
+        except Exception:
+            pass
+        try:
+            configs_to_try.append(
+                types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"])
+            )
+        except Exception:
+            pass
+
+        for cfg in configs_to_try:
+            try:
+                res = client.models.generate_content(
+                    model=model_name,
+                    contents=full_prompt,
+                    config=cfg,
+                )
+                img_bytes = _extract_image_bytes(res)
+                if img_bytes:
+                    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    print(f"[배경 이미지 생성 성공] {model_name}")
+                    return ImageOps.fit(img, (width, height), method=RESAMPLE)
+                continue
+            except errors.APIError as e:
+                code = getattr(e, "code", None)
+                msg_low = str(e).lower()
+                print(f"[경고] 배경 이미지 {model_name} 실패 (code={code}): {e}")
+                if code in (401, 403, 404) or (code == 429 and "limit: 0" in msg_low):
+                    DEAD_IMAGE_MODELS.add(model_name)
+                    break
+                if code == 400:
+                    continue
+                break
+            except Exception as e:
+                print(f"[경고] 배경 이미지 {model_name} 예외: {e}")
+                break
+
+    print("배경 이미지 대체 처리: 이미지 모델 호출 실패 또는 할당량 제한 (단색 배경 적용)")
+    return Image.new("RGB", (width, height), BG_FALLBACK_RGB)
+
 
 # ============================================================
-# 7. ElevenLabs TTS 생성
+# 8. ElevenLabs TTS 생성
 # ============================================================
 def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
-    url = f"{HTTPS}api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+    url = _url(("api", "elevenlabs", "io"), f"/v1/text-to-speech/{ELEVENLABS_VOICE_ID}")
     params = {"output_format": "mp3_44100_128"}
     headers = {
         "xi-api-key": ELEVENLABS_API_KEY,
@@ -521,7 +643,7 @@ def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
 
 
 # ============================================================
-# 8. 캐릭터 PNG 탐색 및 프레임 합성
+# 9. 캐릭터 PNG 탐색 및 프레임 합성
 # ============================================================
 def resolve_character_pair(emotion: str) -> tuple[str, str]:
     target = emotion if emotion in VALID_EMOTIONS else "neutral"
@@ -682,7 +804,7 @@ def make_thumbnail(title_text: str, out_path: str) -> str:
 
 
 # ============================================================
-# 9. 오디오 볼륨 기반 립싱크(0.1초) & FFmpeg 렌더링
+# 10. 오디오 볼륨 기반 립싱크(0.1초) & FFmpeg 렌더링
 # ============================================================
 def compute_mouth_segments(audio_path: str, chunk_ms: int = 100) -> list[tuple[bool, float]]:
     audio = AudioSegment.from_file(audio_path)
@@ -785,13 +907,13 @@ def concat_mp4_files(mp4_list: list[str], out_mp4: str, list_txt: str):
 
 
 # ============================================================
-# 10. 유튜브 비공개 업로드
+# 11. 유튜브 비공개 업로드
 # ============================================================
 def build_youtube_client():
     creds = Credentials(
         token=None,
         refresh_token=YOUTUBE_REFRESH_TOKEN,
-        token_uri=f"{HTTPS}[oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
+        token_uri=_url(("oauth2", "googleapis", "com"), "/token"),
         client_id=YOUTUBE_CLIENT_ID,
         client_secret=YOUTUBE_CLIENT_SECRET,
         scopes=YOUTUBE_UPLOAD_SCOPE,
@@ -836,10 +958,10 @@ def upload_video_private(
 
 
 # ============================================================
-# 11. 텔레그램 알림 및 대본 전송
+# 12. 텔레그램 알림 및 대본 전송
 # ============================================================
 def send_telegram_message(text: str):
-    url = f"{HTTPS}api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = _url(("api", "telegram", "org"), f"/bot{TELEGRAM_BOT_TOKEN}/sendMessage")
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
@@ -852,7 +974,7 @@ def send_telegram_message(text: str):
 
 
 def send_telegram_document(file_path: str, caption: str = ""):
-    url = f"{HTTPS}api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+    url = _url(("api", "telegram", "org"), f"/bot{TELEGRAM_BOT_TOKEN}/sendDocument")
     with open(file_path, "rb") as f:
         resp = requests.post(
             url,
@@ -895,7 +1017,7 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
 
 
 # ============================================================
-# 12. 메인 파이프라인
+# 13. 메인 파이프라인
 # ============================================================
 def main():
     print(f"=== [{TODAY_STR}] 만담 뉴스 봇 실행 시작 ===")
@@ -987,7 +1109,8 @@ def main():
     print(f"[유튜브 롱폼 업로드 완료] video_id={long_id}")
 
     shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
-    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {HTTPS}youtu.be/{long_id}"
+    long_watch_url = _url(("youtu", "be"), f"/{long_id}")
+    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {long_watch_url}"
     shorts_id = upload_video_private(
         youtube,
         sh_final_mp4,
@@ -997,8 +1120,8 @@ def main():
     )
     print(f"[유튜브 쇼츠 업로드 완료] video_id={shorts_id}")
 
-    long_studio_url = f"{HTTPS}[studio.youtube.com/video/](https://studio.youtube.com/video/){long_id}/edit"
-    shorts_studio_url = f"{HTTPS}[studio.youtube.com/video/](https://studio.youtube.com/video/){shorts_id}/edit"
+    long_studio_url = _url(("studio", "youtube", "com"), f"/video/{long_id}/edit")
+    shorts_studio_url = _url(("studio", "youtube", "com"), f"/video/{shorts_id}/edit")
     msg = (
         f"<b>[{html.escape(TODAY_STR)}] 만담 뉴스 영상 업로드 완료 (비공개)</b>\n\n"
         f"<b>롱폼:</b> {html.escape(long_title)}\n"
