@@ -15,7 +15,7 @@ from google.genai import errors, types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 from pydub import AudioSegment
 
 
@@ -42,10 +42,7 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 CHANNEL_NAME = "핵심만팩트체크"
 
 PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
-PRIMARY_IMAGE_MODELS = (
-    "gemini-2.5-flash-image",
-    "gemini-2.0-flash-exp-image-generation",
-)
+PRIMARY_IMAGE_MODEL = "gemini-2.5-flash-image"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
 AUDIO_SPEED = 1.3
@@ -56,13 +53,13 @@ VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
 CATEGORIES = ["정치", "경제", "국제", "IT", "사회", "연예"]
 
 # 크림 인포그래픽 컬러 팔레트 (고대비 가시성 강화)
-CREAM_CENTER = (252, 249, 242)   # #FCF9F2
-CREAM_EDGE = (239, 231, 216)     # #EFE7D8
-INK_DARK = (18, 20, 26)          # 진한 먹색
-INK_MUTED = (78, 82, 94)         # 보조 텍스트
-ACCENT_ORANGE = (234, 88, 12)    # #EA580C
+CREAM_CENTER = (252, 249, 242)      # #FCF9F2
+CREAM_EDGE = (239, 231, 216)        # #EFE7D8
+INK_DARK = (18, 20, 26)             # 진한 먹색
+INK_MUTED = (78, 82, 94)            # 보조 텍스트
+ACCENT_ORANGE = (234, 88, 12)       # #EA580C
 ACCENT_ORANGE_DARK = (185, 60, 10)  # 대비표 우측 라벨용 진한 주황
-ACCENT_GREEN = (15, 118, 110)    # #0F766E
+ACCENT_GREEN = (15, 118, 110)       # #0F766E
 CARD_WHITE = (255, 255, 255)
 CARD_BORDER = (214, 204, 186)
 
@@ -477,21 +474,24 @@ def generate_content_with_fallback(
     raise RuntimeError("사용 가능한 Gemini 모델을 찾지 못했습니다.")
 
 
-def _white_bg_to_transparent(im: Image.Image, threshold: int = 242) -> Image.Image:
-    """흰색 배경 일러스트의 바깥 여백을 깔끔하게 투명 처리"""
-    rgba = im.convert("RGBA")
-    px = rgba.load()
-    w, h = rgba.size
-    for y in range(h):
-        for x in range(w):
-            r, g, b, a = px[x, y]
-            if r >= threshold and g >= threshold and b >= threshold:
-                px[x, y] = (255, 255, 255, 0)
-    bbox = rgba.getbbox()
-    return rgba.crop(bbox) if bbox else rgba
+def _autocrop_white_margin(im: Image.Image, tolerance: int = 14) -> Image.Image:
+    """그림 내부 흰색(자동차, 스마트폰 등)은 보존하고 바깥쪽 흰 여백만 깔끔하게 크롭"""
+    rgb = im.convert("RGB")
+    bg = Image.new("RGB", rgb.size, (255, 255, 255))
+    diff = ImageChops.difference(rgb, bg)
+    diff = ImageChops.add(diff, diff, 2.0, -tolerance)
+    bbox = diff.getbbox()
+    if bbox:
+        pad = 8
+        x0 = max(0, bbox[0] - pad)
+        y0 = max(0, bbox[1] - pad)
+        x1 = min(rgb.width, bbox[2] + pad)
+        y1 = min(rgb.height, bbox[3] + pad)
+        rgb = rgb.crop((x0, y0, x1, y1))
+    return rgb.convert("RGBA")
 
 
-def generate_step_illustration(item_text: str, category: str, out_path: str) -> str | None:
+def generate_step_illustration(item_text: str, category: str, out_path: str, retries: int = 2) -> str | None:
     """steps(1·2·3단계) 카드 내부에 들어갈 플랫 에디토리얼 일러스트 생성"""
     if os.path.exists(out_path):
         return out_path
@@ -504,10 +504,10 @@ def generate_step_illustration(item_text: str, category: str, out_path: str) -> 
         "STRICTLY NO TEXT, NO LETTERS, NO NUMBERS, NO WORDS, NO WATERMARK, NO BORDER."
     )
 
-    for model_name in PRIMARY_IMAGE_MODELS:
+    for attempt in range(retries):
         try:
             res = client.models.generate_content(
-                model=model_name,
+                model=PRIMARY_IMAGE_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_modalities=["IMAGE"],
@@ -520,13 +520,14 @@ def generate_step_illustration(item_text: str, category: str, out_path: str) -> 
                     inline = getattr(part, "inline_data", None)
                     if inline and getattr(inline, "data", None):
                         raw_im = Image.open(io.BytesIO(inline.data))
-                        clean_im = _white_bg_to_transparent(raw_im)
+                        clean_im = _autocrop_white_margin(raw_im)
                         clean_im.save(out_path, format="PNG")
                         print(f"[일러스트 생성 완료] {item_text[:18]} -> {os.path.basename(out_path)}")
                         return out_path
         except Exception as e:
-            print(f"[경고] 일러스트 생성 실패 ({model_name}, '{item_text[:14]}'): {e}")
-            time.sleep(1)
+            print(f"[경고] 일러스트 생성 실패 ({attempt + 1}/{retries}, '{item_text[:14]}'): {e}")
+            if attempt < retries - 1:
+                time.sleep(3)
 
     return None
 
@@ -1167,7 +1168,7 @@ def _render_card_long(
             draw.ellipse((bcx - 38, bcy - 38, bcx + 38, bcy + 38), fill=(accent_c[0], accent_c[1], accent_c[2], 255))
             _draw_centered_text(draw, (bcx - 38, bcy - 38, bcx + 38, bcy + 38), str(i + 1), num_f, (255, 255, 255, 255), stroke_width=1)
 
-            # 일러스트 합성 여부 확인
+            # 일러스트 합성 (흰색 배경 보존 + 여백 크롭)
             illust_path = illusts[i] if i < len(illusts) else None
             has_illust = bool(illust_path and os.path.exists(illust_path))
             if has_illust:
@@ -1183,7 +1184,6 @@ def _render_card_long(
                     print(f"[경고] 일러스트 합성 건너뜀: {e}")
                     has_illust = False
 
-            # 하단 텍스트 (마지막 강조 카드는 1번째 예시처럼 오렌지 텍스트)
             txt_color = (ACCENT_ORANGE[0], ACCENT_ORANGE[1], ACCENT_ORANGE[2], 255) if is_active else (INK_DARK[0], INK_DARK[1], INK_DARK[2], 255)
             if has_illust:
                 _draw_wrapped_centered(draw, (cx0 + 28, cy0 + 404, cx1 - 28, cy1 - 24), items[i], body_f, txt_color, line_gap=14, max_lines=3, stroke_width=1)
@@ -1204,12 +1204,10 @@ def _render_card_long(
         lbl_f = load_korean_font(38)
         txt_f = load_korean_font(58)
 
-        # 왼쪽 라벨 + 텍스트
         draw.rounded_rectangle([(340, 328), (668, 396)], radius=34, fill=(238, 230, 214, 255))
         _draw_centered_text(draw, (340, 328, 668, 396), spec["left_label"], lbl_f, (INK_DARK[0], INK_DARK[1], INK_DARK[2], 255), stroke_width=1)
         _draw_wrapped_centered(draw, (170, 428, 838, 780), spec["left_text"], txt_f, (INK_DARK[0], INK_DARK[1], INK_DARK[2], 255), line_gap=20, max_lines=3, stroke_width=1)
 
-        # 오른쪽 라벨 + 텍스트 (불투명 진한 주황 알약으로 흰 글씨 가시성 완벽 해결)
         draw.rounded_rectangle([(1252, 328), (1580, 396)], radius=34, fill=(ACCENT_ORANGE_DARK[0], ACCENT_ORANGE_DARK[1], ACCENT_ORANGE_DARK[2], 255))
         _draw_centered_text(draw, (1252, 328, 1580, 396), spec["right_label"], lbl_f, (255, 255, 255, 255), stroke_width=1)
         _draw_wrapped_centered(draw, (1082, 428, 1750, 780), spec["right_text"], txt_f, (255, 255, 255, 255), line_gap=20, max_lines=3, stroke_width=1)
@@ -1919,26 +1917,68 @@ def main():
 
     youtube = build_youtube_client()
     long_title = sanitize_youtube_title(pkg["title"])
-    long_id, long_thumb_status = upload_video_private(
-        youtube, long_final_mp4, long_title, pkg["description"], pkg["tags"], thumbnail_path=thumb_path
-    )
-
     shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
-    shorts_desc = f"{sh['description']}\n\n풀버전 보기: {_url(('youtu', 'be'), f'/{long_id}')}"
-    shorts_id, _ = upload_video_private(
-        youtube, sh_final_mp4, shorts_title, shorts_desc, list(pkg["tags"]) + ["Shorts"]
-    )
 
-    msg = (
-        f"<b>[{html.escape(TODAY_STR)}] {CHANNEL_NAME} 인포그래픽 뉴스 업로드 완료 (비공개 / {AUDIO_SPEED}배속)</b>\n\n"
-        f"<b>롱폼:</b> {html.escape(long_title)}\n"
-        f"썸네일 등록: {html.escape(long_thumb_status)}\n"
-        f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{long_id}/edit')}\n"
-        f"미리보기: {_url(('youtu', 'be'), f'/{long_id}')}\n\n"
-        f"<b>쇼츠:</b> {html.escape(shorts_title)}\n"
-        f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{shorts_id}/edit')}"
-    )
-    send_telegram_message(msg)
+    long_id, long_thumb_status, long_err = None, "미시도", None
+    shorts_id, shorts_err = None, None
+
+    try:
+        long_id, long_thumb_status = upload_video_private(
+            youtube, long_final_mp4, long_title, pkg["description"], pkg["tags"], thumbnail_path=thumb_path
+        )
+    except Exception as e:
+        long_err = str(e)
+        print(f"[경고] 롱폼 유튜브 업로드 실패: {e}")
+
+    try:
+        shorts_desc = (
+            f"{sh['description']}\n\n풀버전 보기: {_url(('youtu', 'be'), f'/{long_id}')}"
+            if long_id
+            else sh["description"]
+        )
+        shorts_id, _ = upload_video_private(
+            youtube, sh_final_mp4, shorts_title, shorts_desc, list(pkg["tags"]) + ["Shorts"]
+        )
+    except Exception as e:
+        shorts_err = str(e)
+        print(f"[경고] 쇼츠 유튜브 업로드 실패: {e}")
+
+    msg_parts = [f"<b>[{html.escape(TODAY_STR)}] {CHANNEL_NAME} 실행 결과 ({AUDIO_SPEED}배속)</b>", ""]
+    if long_id:
+        msg_parts.extend(
+            [
+                f"<b>롱폼:</b> {html.escape(long_title)}",
+                f"썸네일 등록: {html.escape(long_thumb_status)}",
+                f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{long_id}/edit')}",
+                f"미리보기: {_url(('youtu', 'be'), f'/{long_id}')}",
+                "",
+            ]
+        )
+    else:
+        msg_parts.extend(
+            [
+                f"<b>롱폼 업로드 실패:</b> {html.escape(long_title)}",
+                f"사유: {html.escape((long_err or '')[:220])}",
+                "",
+            ]
+        )
+
+    if shorts_id:
+        msg_parts.extend(
+            [
+                f"<b>쇼츠:</b> {html.escape(shorts_title)}",
+                f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{shorts_id}/edit')}",
+            ]
+        )
+    else:
+        msg_parts.extend(
+            [
+                f"<b>쇼츠 업로드 실패:</b> {html.escape(shorts_title)}",
+                f"사유: {html.escape((shorts_err or '')[:220])}",
+            ]
+        )
+
+    send_telegram_message("\n".join(msg_parts))
     send_telegram_document(script_txt, caption=f"{TODAY_STR} {CHANNEL_NAME} 대본 ({AUDIO_SPEED}배속)")
     print("=== 전체 파이프라인 완료 ===")
 
