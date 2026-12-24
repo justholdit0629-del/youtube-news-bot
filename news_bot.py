@@ -42,7 +42,11 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 CHANNEL_NAME = "핵심만팩트체크"
 
 PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
-PRIMARY_IMAGE_MODEL = "gemini-3.1-flash-image"
+IMAGE_MODEL_CANDIDATES = (
+    "gemini-3.1-flash-image-preview",
+    "gemini-3.1-flash-image",
+    "gemini-2.5-flash-image",
+)
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
 AUDIO_SPEED = 1.3
@@ -492,7 +496,7 @@ def _autocrop_white_margin(im: Image.Image, tolerance: int = 14) -> Image.Image:
 
 
 def generate_step_illustration(item_text: str, category: str, out_path: str, retries: int = 2) -> str | None:
-    """steps(1·2·3단계) 카드 내부에 들어갈 플랫 에디토리얼 일러스트 생성"""
+    """steps(1·2·3단계) 카드 내부에 들어갈 플랫 에디토리얼 일러스트 생성 (모델 자동 폴백)"""
     if os.path.exists(out_path):
         return out_path
 
@@ -504,30 +508,33 @@ def generate_step_illustration(item_text: str, category: str, out_path: str, ret
         "STRICTLY NO TEXT, NO LETTERS, NO NUMBERS, NO WORDS, NO WATERMARK, NO BORDER."
     )
 
-    for attempt in range(retries):
-        try:
-            res = client.models.generate_content(
-                model=PRIMARY_IMAGE_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                ),
-            )
-            candidates = getattr(res, "candidates", None) or []
-            for cand in candidates:
-                parts = getattr(getattr(cand, "content", None), "parts", None) or []
-                for part in parts:
-                    inline = getattr(part, "inline_data", None)
-                    if inline and getattr(inline, "data", None):
-                        raw_im = Image.open(io.BytesIO(inline.data))
-                        clean_im = _autocrop_white_margin(raw_im)
-                        clean_im.save(out_path, format="PNG")
-                        print(f"[일러스트 생성 완료] {item_text[:18]} -> {os.path.basename(out_path)}")
-                        return out_path
-        except Exception as e:
-            print(f"[경고] 일러스트 생성 실패 ({attempt + 1}/{retries}, '{item_text[:14]}'): {e}")
-            if attempt < retries - 1:
-                time.sleep(3)
+    for model_name in IMAGE_MODEL_CANDIDATES:
+        for attempt in range(retries):
+            try:
+                res = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                    ),
+                )
+                candidates = getattr(res, "candidates", None) or []
+                for cand in candidates:
+                    parts = getattr(getattr(cand, "content", None), "parts", None) or []
+                    for part in parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            raw_im = Image.open(io.BytesIO(inline.data))
+                            clean_im = _autocrop_white_margin(raw_im)
+                            clean_im.save(out_path, format="PNG")
+                            print(f"[일러스트 생성 완료] ({model_name}) {item_text[:18]} -> {os.path.basename(out_path)}")
+                            return out_path
+            except Exception as e:
+                print(f"[경고] 일러스트 생성 실패 ({model_name}, {attempt + 1}/{retries}, '{item_text[:14]}'): {e}")
+                if "404" in str(e) or "NOT_FOUND" in str(e):
+                    break
+                if attempt < retries - 1:
+                    time.sleep(2)
 
     return None
 
