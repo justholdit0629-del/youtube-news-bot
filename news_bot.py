@@ -2344,9 +2344,9 @@ def main():
         )
 
         scene_mp4 = f"{prefix}.mp4"
-        # 롱폼은 카드 전환 시 4% 확대 효과 유지 (효과음 없음)
+        # 롱폼도 화면 확대/흔들림 효과 완전 제거
         render_scene_mp4(frame_paths, segments, audio_dur, fast_wav, scene_mp4, f"{prefix}_concat.txt",
-                         cuts=cut_times(segments, slide_of_sub))
+                         cuts=None)
         long_mp4_parts.append(scene_mp4)
 
     long_raw_mp4 = os.path.join(OUTPUT_DIR, f"long_raw_{DATE_TAG}.mp4")
