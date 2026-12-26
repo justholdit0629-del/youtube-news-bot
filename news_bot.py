@@ -36,17 +36,13 @@ DATE_TAG = datetime.now(KST).strftime("%Y-%m-%d")
 
 OUTPUT_DIR = "output"
 ASSETS_DIR = "assets"
+ICONS_DIR = os.path.join(ASSETS_DIR, "icons")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(ASSETS_DIR, exist_ok=True)
 
 CHANNEL_NAME = "핵심만팩트체크"
 
 PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
-IMAGE_MODEL_CANDIDATES = (
-    "gemini-3.1-flash-image-preview",
-    "gemini-3.1-flash-image",
-    "gemini-2.5-flash-image",
-)
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
 AUDIO_SPEED = 1.3
@@ -300,7 +296,7 @@ def extract_json(raw_text: str) -> dict:
 def sanitize_youtube_title(title: str, suffix: str = "") -> str:
     clean = re.sub(r"[<>]", "", str(title or "")).strip()
     if not clean:
-        clean = f"{TODAY_STR} 오늘의 핵심 뉴스 만담"
+        clean = f"{TODAY_STR} 오늘의 핵심 뉴스"
     if suffix and suffix.lower() not in clean.lower():
         max_len = 100 - len(suffix) - 1
         clean = f"{clean[:max_len].strip()} {suffix}"
@@ -329,7 +325,7 @@ def sanitize_youtube_tags(tags) -> list[str]:
 
 
 # ============================================================
-# 4. 6대 분야 뉴스 + 영문 글로벌 경제·주식 뉴스 + 시세 수집
+# 4. 6대 분야 뉴스 + 영문 글로벌 경제 뉴스 + 시세 방향성 조회
 # ============================================================
 def fetch_category_news(category: str, max_items: int = 5) -> list[dict]:
     query_map = {
@@ -405,13 +401,13 @@ def fetch_global_economy_news(max_items: int = 5) -> list[dict]:
 
 
 def fetch_market_data() -> str:
-    """국내·미국 주요 지수 및 환율 직접 조회"""
+    """국내·미국 주요 지수 및 환율의 '방향성(상승/하락/보합)'만 조회 (TTS 숫자 오류 원천 차단)"""
     symbols = (
         ("코스피", "%5EKS11"),
         ("코스닥", "%5EKQ11"),
-        ("S&P500", "%5EGSPC"),
-        ("나스닥", "%5EIXIC"),
-        ("원/달러 환율", "KRW=X"),
+        ("미국 S&P500", "%5EGSPC"),
+        ("미국 나스닥", "%5EIXIC"),
+        ("원달러 환율", "KRW=X"),
     )
     lines = []
     for name, symbol in symbols:
@@ -428,7 +424,18 @@ def fetch_market_data() -> str:
             day = datetime.fromtimestamp(ts, KST)
             if (datetime.now(KST) - day).days > 5:
                 raise ValueError(f"오래된 데이터: {day:%Y-%m-%d}")
-            lines.append(f"- {name}: {last:,.2f} (직전 거래일 대비 {(last / prev - 1) * 100:+.2f}%, 기준 {day:%m월 %d일})")
+            pct = (last / prev - 1) * 100
+            if pct >= 1.5:
+                trend = "큰 폭으로 상승 마감"
+            elif pct >= 0.2:
+                trend = "상승 마감"
+            elif pct <= -1.5:
+                trend = "큰 폭으로 하락 마감"
+            elif pct <= -0.2:
+                trend = "하락 마감"
+            else:
+                trend = "보합권 마감"
+            lines.append(f"- {name}: {trend} (기준 {day:%m월 %d일})")
         except Exception as e:
             print(f"[경고] 시세 조회 실패 ({name}): {e}")
     return "\n".join(lines)
@@ -448,7 +455,7 @@ def collect_all_news() -> dict:
 
 
 # ============================================================
-# 5. Gemini 모델 목록 캐시, 텍스트 폴백 및 steps 일러스트 생성
+# 5. Gemini 텍스트 모델 폴백 + 로컬 40장 그림 매칭 (이미지 비용 0원)
 # ============================================================
 def list_available_models():
     global CACHED_ALL_MODELS
@@ -566,77 +573,78 @@ def generate_content_with_fallback(
     raise RuntimeError("사용 가능한 Gemini 모델을 찾지 못했습니다.")
 
 
-def _autocrop_white_margin(im: Image.Image, tolerance: int = 14) -> Image.Image:
-    """그림 내부 흰색(자동차, 스마트폰 등)은 보존하고 바깥쪽 흰 여백만 깔끔하게 크롭"""
-    rgb = im.convert("RGB")
-    bg = Image.new("RGB", rgb.size, (255, 255, 255))
-    diff = ImageChops.difference(rgb, bg)
-    diff = ImageChops.add(diff, diff, 2.0, -tolerance)
-    bbox = diff.getbbox()
-    if bbox:
-        pad = 8
-        x0 = max(0, bbox[0] - pad)
-        y0 = max(0, bbox[1] - pad)
-        x1 = min(rgb.width, bbox[2] + pad)
-        y1 = min(rgb.height, bbox[3] + pad)
-        rgb = rgb.crop((x0, y0, x1, y1))
-    return rgb.convert("RGBA")
+# 키워드 -> 저장된 로컬 PNG 파일명 매핑 (40장)
+ICON_KEYWORDS = [
+    ("loan.png", ("대출", "주담대", "이자", "빚", "신용", "상환", "DSR")),
+    ("rate_up.png", ("금리 인상", "금리 오름", "고금리", "금리 상승")),
+    ("rate_down.png", ("금리 인하", "금리 내림", "금리 동결", "금리 하락")),
+    ("savings.png", ("예금", "적금", "저축", "통장", "시드")),
+    ("grocery.png", ("물가", "장바구니", "식비", "마트", "인플레", "밥상", "외식")),
+    ("salary.png", ("월급", "연봉", "임금", "직장인", "보너스", "소득")),
+    ("tax.png", ("세금", "연말정산", "종부세", "양도세", "과세", "국세")),
+    ("real_estate.png", ("집값", "부동산", "아파트", "전세", "월세", "청약", "분양")),
+    ("utility_bill.png", ("전기", "가스", "난방", "공과금", "요금")),
+    ("wallet_alert.png", ("지갑", "생활비", "적자", "비상", "파산", "부담")),
+    ("stock_up.png", ("급등", "폭등", "상승", "랠리", "최고치", "불장", "반등")),
+    ("stock_down.png", ("급락", "폭락", "하락", "하락장", "조정", "손실", "매도")),
+    ("volatility.png", ("급등락", "변동성", "롤러코스터", "출렁", "혼조")),
+    ("fx_dollar.png", ("환율", "달러", "원화", "엔화", "외환", "킹달러")),
+    ("semi_stock.png", ("엔비디아", "브로드컴", "삼성전자", "하이닉스", "반도체주", "HBM")),
+    ("dividend.png", ("배당", "배당주", "ETF", "현금흐름")),
+    ("pension.png", ("연금", "노후", "퇴직", "IRP", "ISA")),
+    ("fed.png", ("연준", "파월", "FOMC", "중앙은행", "한은", "한국은행")),
+    ("earnings.png", ("실적", "매출", "영업이익", "어닝", "흑자", "적자")),
+    ("bubble_warn.png", ("거품", "버블", "경고", "리스크", "위기", "과열")),
+    ("ai.png", ("AI", "인공지능", "챗GPT", "제미나이", "로봇", "자율주행")),
+    ("chip.png", ("반도체", "칩", "파운드리", "수율", "TSMC")),
+    ("smartphone.png", ("스마트폰", "아이폰", "갤럭시", "애플", "모바일", "앱")),
+    ("ev_car.png", ("전기차", "테슬라", "배터리", "현대차", "자동차")),
+    ("security.png", ("해킹", "보안", "유출", "사기", "피싱", "개인정보")),
+    ("us_china.png", ("미중", "미국", "중국", "갈등", "제재", "패권")),
+    ("trade_tariff.png", ("관세", "무역", "수출", "수입", "공급망")),
+    ("oil.png", ("원유", "유가", "기름값", "중동", "OPEC", "에너지")),
+    ("assembly.png", ("국회", "법안", "본회의", "의원", "탄핵", "예산")),
+    ("gov_announce.png", ("정부", "대통령", "발표", "정책", "부처", "지원금")),
+    ("law_court.png", ("법원", "재판", "판결", "검찰", "경찰", "수사", "구속")),
+    ("party_clash.png", ("여당", "야당", "여야", "대립", "격돌", "논란")),
+    ("accident.png", ("사건", "사고", "화재", "범죄", "피해")),
+    ("weather.png", ("날씨", "한파", "폭염", "태풍", "지진", "재난", "미세먼지")),
+    ("medical.png", ("의료", "병원", "건강", "의사", "약", "질병", "보험")),
+    ("education.png", ("교육", "학교", "아이", "학원", "입시", "수능", "출산")),
+    ("broadcast.png", ("방송", "드라마", "영화", "넷플릭스", "예능", "배우")),
+    ("music.png", ("음악", "공연", "콘서트", "가수", "K팝", "아이돌", "차트")),
+    ("celebration.png", ("결혼", "열애", "축하", "수상", "컴백", "흥행")),
+    ("fire_goal.png", ("파이어", "부업", "투잡", "은퇴", "목표", "여유")),
+]
+
+CATEGORY_DEFAULT_ICON = {
+    "경제": "wallet_alert.png",
+    "IT": "ai.png",
+    "국제": "trade_tariff.png",
+    "정치": "assembly.png",
+    "사회": "gov_announce.png",
+    "연예": "broadcast.png",
+}
 
 
-def generate_step_illustration(item_text: str, category: str, out_path: str, retries: int = 2) -> str | None:
-    """steps(1·2·3단계) 카드 내부에 들어갈 플랫 에디토리얼 일러스트 생성 (모델 자동 폴백)"""
-    if os.path.exists(out_path):
-        return out_path
-
-    prompt = (
-        f"Flat vector editorial infographic spot illustration representing: '{item_text}' (news category: {category}). "
-        "Clean crisp dark ink outlines, vibrant modern editorial colors, simple iconic visual metaphor "
-        "(such as microchips, glowing rare earth crystals, coins, charts, smartphones, electric cars, globes, or gavels). "
-        "Centered isolated subject on a pure solid white background (#FFFFFF). "
-        "STRICTLY NO TEXT, NO LETTERS, NO NUMBERS, NO WORDS, NO WATERMARK, NO BORDER."
-    )
-
-    for model_name in IMAGE_MODEL_CANDIDATES:
-        for attempt in range(retries):
-            try:
-                res = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                    ),
-                )
-                candidates = getattr(res, "candidates", None) or []
-                for cand in candidates:
-                    parts = getattr(getattr(cand, "content", None), "parts", None) or []
-                    for part in parts:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            raw_im = Image.open(io.BytesIO(inline.data))
-                            clean_im = _autocrop_white_margin(raw_im)
-                            clean_im.save(out_path, format="PNG")
-                            print(f"[일러스트 생성 완료] ({model_name}) {item_text[:18]} -> {os.path.basename(out_path)}")
-                            return out_path
-            except Exception as e:
-                print(f"[경고] 일러스트 생성 실패 ({model_name}, {attempt + 1}/{retries}, '{item_text[:14]}'): {e}")
-                if "404" in str(e) or "NOT_FOUND" in str(e):
-                    break
-                if attempt < retries - 1:
-                    time.sleep(2)
-
-    return None
+def pick_local_illustration(item_text: str, category: str) -> str | None:
+    """저장된 40장 중 키워드에 맞는 그림 선택 (없으면 분야 대표 그림)"""
+    text = str(item_text or "")
+    for fname, keywords in ICON_KEYWORDS:
+        if any(kw.lower() in text.lower() for kw in keywords):
+            path = os.path.join(ICONS_DIR, fname)
+            if os.path.exists(path):
+                return path
+    fallback = os.path.join(ICONS_DIR, CATEGORY_DEFAULT_ICON.get(category, "wallet_alert.png"))
+    return fallback if os.path.exists(fallback) else None
 
 
 def enrich_steps_with_illustrations(cards: list[dict], category: str, prefix: str) -> list[dict]:
-    """steps 타입 카드의 각 항목(1·2·3)에 일러스트 경로를 미리 생성해 부착"""
+    """API 호출 없이 로컬 assets/icons/에서 즉시 그림 매칭 (비용 0원)"""
     enriched = []
-    for c_idx, card in enumerate(cards):
+    for card in cards:
         if card.get("type") == "steps":
-            illusts = []
-            for i_idx, item_txt in enumerate(card.get("items") or []):
-                out_png = f"{prefix}_step_{c_idx}_{i_idx}.png"
-                illust_path = generate_step_illustration(item_txt, category, out_png)
-                illusts.append(illust_path)
+            illusts = [pick_local_illustration(txt, category) for txt in (card.get("items") or [])]
             enriched.append({**card, "illusts": illusts})
         else:
             enriched.append(card)
@@ -644,7 +652,7 @@ def enrich_steps_with_illustrations(cards: list[dict], category: str, prefix: st
 
 
 # ============================================================
-# 6. 대본 + 인포그래픽 카드 덱 동시 생성 (10분 롱폼 + 영문 글로벌 경제 번역)
+# 6. 대본 + 인포그래픽 카드 덱 동시 생성 (8가지 후킹 제목 + 숫자 낭독 금지)
 # ============================================================
 def _fallback_cards(category: str, subtitle: str, narration: str) -> list[dict]:
     sents = split_subtitles(narration, max_chars=24)
@@ -742,7 +750,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
             lines = "  - 수집된 헤드라인 없음 (오늘 기준 해당 분야 핵심 흐름 중심으로 구성)"
         news_text_parts.append(f"[{cat}]\n{lines}")
     news_summary = "\n\n".join(news_text_parts)
-    market = market_data or "(조회 실패: 지수·환율 숫자를 말하지 마세요)"
+    market = market_data or "(조회 실패: 시세 흐름을 단정하지 마세요)"
 
     prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 초등학생 고학년도 웃으면서 이해하게 풀어주는 유튜브 인포그래픽 뉴스쇼 '{CHANNEL_NAME}' 작가입니다.
 아래 6대 분야 뉴스를 바탕으로 **약 10분 분량의 롱폼 대본(6개 장면)**과 각 장면의 인포그래픽 카드 구성, 쇼츠 대본을 JSON으로 작성하세요.
@@ -753,29 +761,51 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
 [시세 데이터]
 {market}
 
+[제목 생성 규칙 — 최우선]
+- 롱폼 `title`, 쇼츠 `title`, 1번 장면 `subtitle`, 썸네일 문구는 반드시 아래 8가지 유형과 6가지 규칙을 따라 작성하세요.
+- **제목 8가지 유형 (템플릿 & 예시):**
+  1. 이유 숨기기: [기대/상식]은 그대로인데 [내 돈]이 바뀐 이유 (예: 금리는 그대로인데 내 대출 이자가 오른 이유)
+  2. 반대 상황: [전체 지표]는 올랐는데 [내 상황]만 반대인 이유 (예: 코스피는 올랐는데 내 계좌만 파란 이유)
+  3. 조용한 변화: 뉴스는 조용한데 [생활 현장]이 먼저 알려준 것 (예: 뉴스는 조용한데 장바구니가 먼저 알려준 것)
+  4. 행동 추적: 다들 [행동A] 할 때 [큰손/기관]이 [행동B] 한 곳 (예: 다들 살 때 외국인이 조용히 팔고 나간 곳)
+  5. 놓친 것: [이슈] 뉴스에서 다들 지나친 한 가지 (예: 환율 뉴스에서 다들 지나친 한 가지)
+  6. 내 일 연결: [특정 시점] 전에 꼭 알아야 할 오늘 뉴스 (예: 월급날 전에 꼭 알아야 할 오늘 뉴스)
+  7. 질문형: 지금 [선택], 하면 진짜 이득일까? (예: 지금 대출, 갈아타면 진짜 이득일까?)
+  8. 내 이야기: [내 페르소나]가 오늘 뉴스 보고 멈칫한 이유 (예: 아빠가 오늘 뉴스 보고 멈칫한 이유)
+- **필수 철칙 6가지:**
+  1. 반드시 오늘 기사(헤드라인)에 실제로 존재하는 사실만 사용한다. 기사에 없는 '큰손 매도', '급변', '손절' 등을 지어내지 않는다.
+  2. 추상적인 경제 용어(기준금리, 물가, 지수 등) 대신 시청자의 일상 단어(내 이자, 장바구니, 월급, 내 계좌 등)를 주어로 쓴다.
+  3. 결론을 제목에 다 쓰지 말고, 이유·반전·놓친 한 가지 중 하나를 비워두어 궁금증을 만든다.
+  4. 매수·매도·목표가·수익 보장 같은 투자 권유 표현은 쓰지 않는다.
+  5. 위 8가지 유형 중 그날 뉴스와 가장 잘 맞는 유형 1개를 골라 **25자 이내**로 제목을 뽑는다.
+  6. 대본(롱폼 1번 장면 `narration`, 쇼츠 `narration`)의 **첫 5~10초(첫 1~2문장) 안에 제목에서 비워둔 답의 핵심을 바로 말한다.**
+
 [편성 및 10분 분량 원칙 — 최우선]
 - 순서: 경제·증시(국내+영문 글로벌 경제) → IT·반도체 → 국제 → 정치 → 사회 → 연예
+- **지수·숫자 낭독 금지 (매우 중요):**
+  - 코스피·코스닥·S&P500·나스닥·환율의 **정확한 지수 숫자나 소수점(%)은 절대 쓰지 마세요.**
+  - 반드시 [시세 데이터]의 흐름만 받아서 **"코스피는 상승 마감했고, 코스닥은 하락 마감했어"**, **"미국 증시는 상승으로 마쳤어"**처럼 자연스러운 방향성으로만 말하세요.
+  - 본문 전체에서도 소수점이 들어간 복잡한 숫자(예: 100.0, 2,599.53)는 쓰지 말고, 꼭 필요한 큰 금액만 "약 230조 원", "3퍼센트대"처럼 읽기 쉽게 풀어서 쓰세요.
 - **경제 장면(국내+글로벌 통합 해설):**
-  - 첫 두 문장은 15초 훅: 오늘 내 지갑에 가장 큰 뉴스를 질문이나 시세 숫자로 바로 던지세요. 첫 장면 subtitle, 영상 title, 썸네일 문구도 이 내용에 맞추세요.
-  - `[영문 글로벌 경제]`로 표시된 외신 헤드라인 중 핵심 이슈 1~2개를 **자연스러운 한국어로 번역·해설**해서 국내 증시·환율·내 대출/생활비와 연결 지어 설명하세요. (영어 원문을 그대로 읽지 말고 반드시 쉬운 한국어로 풀어서 말하세요.)
+  - 첫 1~2문장(5~10초): 롱폼 제목에서 비워둔 빈칸의 핵심 답을 바로 던지며 시작하세요.
+  - `[영문 글로벌 경제]` 외신 헤드라인 중 핵심 이슈 1~2개를 자연스러운 한국어로 번역·해설해 내 대출·생활비와 연결 지어 설명하세요. (영어 원문을 그대로 읽지 말고 반드시 쉬운 한국어로 풀어서 말하세요.)
 - **장면별 목표 분량(공백 포함, 1.3배속 약 10분 달성용):**
   - 경제: **1,500~1,800자** (국내 + 영문 글로벌 경제 번역 해설 포함)
   - IT·국제·정치·사회: **각 800~950자**
   - 연예: **550~700자** ("내일 같이 볼 것" 한 문장으로 마무리)
   - 쇼츠 narration: **280~350자**
 - 카드 개수: 경제는 **5개**, 나머지는 **4개** (모든 장면에 "steps" 카드 최소 1개 포함).
-- 지수·환율 숫자는 [시세 데이터]에 있는 것만 기준 날짜와 함께 말하고, 다른 수치는 헤드라인에 있는 것만 쓰세요.
-- 오른 이유·내린 이유는 헤드라인에 근거가 있을 때만 말하고, 종목 추천·목표가·매수/매도 시점 단정은 금지합니다.
+- 종목 추천·목표가·매수/매도 시점 단정은 금지합니다.
 
 [쇼츠 원칙 — 반드시 경제·증시]
 - category는 "경제"입니다.
-- hook_text(16자 이내)는 시세 숫자나 내 돈이 걸린 질문으로 쓰세요. 과장·공포 조장은 금지합니다.
-- narration 첫 문장은 1.5초 안에 읽히는 짧은 훅이고, 바로 "내 대출·생활비·저축에 무슨 상관인지"로 이어가세요. '댓글 링크'는 절대 언급하지 마세요.
+- `title`(25자 이내)과 `hook_text`(16자 이내)도 위 8가지 유형 중 1개를 골라 시청자 일상 주어로 호기심을 자극하세요.
+- `narration` 첫 1~2문장(5~10초) 안에 쇼츠 제목에서 비워둔 답의 핵심을 바로 말하고, 지수 숫자·소수점 없이 내 대출·생활비 영향으로 풀어주세요. '댓글 링크'는 절대 언급하지 마세요.
 
 [작성 원칙]
 1. 말투(매우 중요): 친한 선배가 말하듯 **공손한 반말**로 쓰세요. ('~했대', '~인 거지', '같이 보자')
   - '자, 여러분'으로 시작하지 말고, 각 장면 첫 문장은 바로 질문이나 핵심 사실로 시작하세요.
-  - 장면마다 여는 방식(질문, 숫자, 비유, 반전)을 다르게 하세요.
+  - 장면마다 여는 방식(질문, 비유, 반전)을 다르게 하세요.
   - 무대 지시문, 괄호 지문, 마크다운 기호(*, #) 없이 낭독 대사만 작성하세요.
 [내 프로필]
 {MY_PROFILE}
@@ -795,7 +825,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     - "twist": {{"type": "twist", "top_text": "질문 또는 통념 (18자 이내)", "bottom_text": "오렌지색 핵심 반전/결론 (18자 이내)"}}
     - "steps": {{"type": "steps", "title": "카드 묶음 제목 (16자 이내)", "items": ["1번 핵심 (18자 이내)", "2번 핵심 (18자 이내)", "3번 핵심 (18자 이내)"]}}
     - "compare": {{"type": "compare", "title": "비교 제목 (18자 이내)", "left_label": "왼쪽 라벨 (8자 이내)", "left_text": "왼쪽 내용 (20자 이내)", "right_label": "오른쪽 라벨 (8자 이내)", "right_text": "오른쪽 내용 (20자 이내)", "symbol": "VS 또는 ≠"}}
-    - "stat": {{"type": "stat", "eyebrow": "위쪽 보조 설명 (18자 이내)", "big_text": "초대형 숫자나 핵심어 (8자 이내)", "caption": "아래쪽 한 줄 해설 (24자 이내)"}}
+    - "stat": {{"type": "stat", "eyebrow": "위쪽 보조 설명 (18자 이내)", "big_text": "초대형 핵심 키워드 (8자 이내)", "caption": "아래쪽 한 줄 해설 (24자 이내)"}}
     - "check": {{"type": "check", "title": "핵심 체크 제목 (18자 이내)", "items": ["체크 1 (22자 이내)", "체크 2 (22자 이내)", "체크 3 (22자 이내)"]}}
 5. 썸네일 문구(2줄 핵심 카피):
   - thumbnail_top: 상단 작은 보조 문구 (10자 이내)
@@ -805,7 +835,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
 
 [반드시 아래 JSON 스키마로만 응답]
 {{
-  "title": "클릭을 유도하는 롱폼 유튜브 제목 (55자 이내)",
+  "title": "8가지 유형 중 1개로 뽑은 25자 이내 후킹 롱폼 제목",
   "description": "유튜브 설명글 (요약 + 해시태그 포함)",
   "tags": ["뉴스", "오늘의뉴스", "핵심만팩트체크", "경제뉴스", "미국증시"],
   "thumbnail_top": "오늘 핵심 정리",
@@ -816,7 +846,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
       "category": "경제",
       "subtitle": "오프닝 화면에 뜰 굵은 장면 제목 (22자 이내)",
       "emotion": "neutral",
-      "narration": "해당 장면의 쉬운 해설 + 풍자 (공손한 반말)",
+      "narration": "첫 5~10초 안에 제목 빈칸의 답을 바로 말하고 이어가는 쉬운 해설 (공손한 반말)",
       "my_line": "내 한마디",
       "cards": [
         {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
@@ -829,11 +859,11 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   ],
   "shorts": {{
     "category": "경제",
-    "title": "쇼츠 제목 (45자 이내)",
+    "title": "8가지 유형 중 1개로 뽑은 25자 이내 후킹 쇼츠 제목",
     "description": "쇼츠 설명글 (풀버전 안내 포함)",
     "hook_text": "쇼츠 오프닝 후킹 제목 (16자 이내)",
     "emotion": "surprised",
-    "narration": "쇼츠 쉬운 해설 + 풍자 (공손한 반말)",
+    "narration": "첫 5~10초 안에 제목 빈칸의 답을 바로 말하는 쇼츠 해설 (공손한 반말)",
     "my_line": "내 한마디",
     "cards": [
       {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
@@ -900,7 +930,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
     sh_narration = re.sub(r"[*_#`]+", "", str(shorts.get("narration") or "")).strip()
     if not sh_narration:
         sh_narration = normalized_scenes[0]["narration"][:320]
-    sh_hook = str(shorts.get("hook_text") or "오늘 난리 난 핵심 이슈!").strip()
+    sh_hook = str(shorts.get("hook_text") or "오늘 뉴스에서 놓친 한 가지").strip()
     sh_cat = "경제"
     sh_cards = _normalize_cards(shorts.get("cards"), sh_cat, sh_hook, sh_narration)[:3]
 
@@ -909,8 +939,8 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
     if not t_line1 or not t_line2:
         fallback_sub = normalized_scenes[0]["subtitle"].split()
         mid = max(1, len(fallback_sub) // 2)
-        t_line1 = t_line1 or " ".join(fallback_sub[:mid]) or "오늘 터진 핵심 뉴스"
-        t_line2 = t_line2 or " ".join(fallback_sub[mid:]) or "진짜 이유 총정리"
+        t_line1 = t_line1 or " ".join(fallback_sub[:mid]) or "오늘 뉴스 보고"
+        t_line2 = t_line2 or " ".join(fallback_sub[mid:]) or "멈칫한 진짜 이유"
 
     return {
         "title": str(pkg.get("title") or f"{TODAY_STR} 오늘의 핵심 뉴스").strip(),
@@ -968,7 +998,6 @@ def check_numbers(pkg: dict, sources: str) -> list[str]:
     """대본의 숫자가 헤드라인·시세·프로필에 있는지 대조 (반올림 및 영문 단위 환산 허용)"""
     allowed = [n.replace(",", "") for n in NUM_RE.findall(sources)]
     values = [float(n) for n in allowed]
-    # 영문 단위를 한국식으로 환산해 허용 (2 billion = 20억, 5 million = 500만)
     for num, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s?(billion|million|bn)\b", sources, re.I):
         scale = 100 if unit.lower() == "million" else 10
         values.append(round(float(num.replace(",", "")) * scale, 4))
@@ -988,7 +1017,7 @@ def check_numbers(pkg: dict, sources: str) -> list[str]:
 
 
 def check_rules(pkg: dict, market_data: str) -> list[str]:
-    issues = [] if market_data else ["시세 조회 실패: 증시 숫자를 확인할 수 없음"]
+    issues = [] if market_data else ["시세 조회 실패: 증시 흐름을 확인할 수 없음"]
     for sc in pkg["long_scenes"]:
         lo, hi = LENGTH_RANGE.get(sc["category"], (0, 10**6))
         if not lo <= len(sc["narration"]) <= hi:
@@ -997,7 +1026,7 @@ def check_rules(pkg: dict, market_data: str) -> list[str]:
     if missing:
         issues.append(f"빠진 장면: {', '.join(missing)}")
     for where, text in _script_texts(pkg):
-        hit = re.search(r"목표\s?주?가|매수\s?타이밍|매도\s?타이밍|추천\s?종목|지금\s?(사세요|사야|팔아야|담아)", text)
+        hit = re.search(r"목표\s?주?가|매수\s?타이밍|매도\s?타이밍|추천\s?종목|수익\s?보장|지금\s?(사세요|사야|팔아야|담아)", text)
         if hit:
             issues.append(f"[{where}] 투자 권유로 보이는 표현: {hit.group()}")
     return issues
@@ -1008,7 +1037,7 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
     prompt = f"""당신은 깐깐한 팩트체커입니다. 아래 [근거]만 사용해 [대본]을 검사하세요. 당신의 기억은 근거가 아닙니다.
 영문 헤드라인을 한국어로 자연스럽게 번역·요약한 것은 정상입니다.
 문제로 볼 것: 근거에 없는 사건·발언·원인 설명, 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
-'내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 질문은 문제가 아닙니다.
+기사에 없는 '큰손 매도·급변·손절' 과장, '내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 질문은 문제가 아닙니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -1118,7 +1147,7 @@ def speed_up_audio(in_mp3: str, out_wav: str, speed: float = AUDIO_SPEED) -> str
 
 
 # ============================================================
-# 8. 크림 인포그래픽 카드 렌더링 엔진 (초굵은 폰트 + 황금비율 일러스트)
+# 8. 크림 인포그래픽 카드 렌더링 엔진 (초굵은 폰트 + 로컬 40장 그림)
 # ============================================================
 def _lerp_color(c1, c2, t: float):
     return (
@@ -1942,7 +1971,7 @@ def make_thumbnail(
 
 
 # ============================================================
-# 10. 립싱크 타이밍 계산 + FFmpeg 고속 인포그래픽 합성 + BGM + LUFS
+# 10. 립싱크 타이밍 계산 + FFmpeg 합성 (효과음 제거 · 롱폼만 줌 유지)
 # ============================================================
 def compute_mouth_and_sub_segments(
     audio_path: str,
@@ -2038,19 +2067,15 @@ def render_scene_mp4(
     cuts = [c for c in (cuts or []) if 0 < c < safe_dur]
     with Image.open(merged[0][0]) as first:
         fw, fh = first.size
+
     vf = f"fps={FPS}"
-    audio_args = ["-map", "0:v", "-map", "1:a"]
     if cuts:
+        # 롱폼 전환 시 소리(anoisesrc) 없이 4% 살짝 확대 후 복귀 효과만 적용
         punch = "+".join(f"gte(t,{c:.3f})*max(0,1-(t-{c:.3f})/0.35)" for c in cuts)
         vf += f",scale=w='trunc(iw*(1+0.04*({punch}))/2)*2':h='trunc(ih*(1+0.04*({punch}))/2)*2':eval=frame,crop={fw}:{fh}"
-        n = len(cuts)
-        fc = f"[0:v]{vf},format=yuv420p[v];anoisesrc=d=0.18:c=pink:a=0.25:r=44100,highpass=f=900,afade=t=in:d=0.06,afade=t=out:st=0.06:d=0.12,aformat=channel_layouts=stereo,asplit={n}" + "".join(f"[w{i}]" for i in range(n)) + ";"
-        fc += "".join(f"[w{i}]adelay={int(c * 1000)}:all=1[d{i}];" for i, c in enumerate(cuts))
-        fc += "[1:a]" + "".join(f"[d{i}]" for i in range(n)) + f"amix=inputs={n + 1}:duration=first:normalize=0[a]"
-        filters = ["-filter_complex", fc]
-        audio_args = ["-map", "[v]", "-map", "[a]"]
-    else:
-        filters = ["-vf", vf + ",format=yuv420p"]
+
+    filters = ["-vf", vf + ",format=yuv420p"]
+    audio_args = ["-map", "0:v", "-map", "1:a"]
 
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -2319,6 +2344,7 @@ def main():
         )
 
         scene_mp4 = f"{prefix}.mp4"
+        # 롱폼은 카드 전환 시 4% 확대 효과 유지 (효과음 없음)
         render_scene_mp4(frame_paths, segments, audio_dur, fast_wav, scene_mp4, f"{prefix}_concat.txt",
                          cuts=cut_times(segments, slide_of_sub))
         long_mp4_parts.append(scene_mp4)
@@ -2355,8 +2381,9 @@ def main():
     )
 
     sh_raw_mp4 = os.path.join(OUTPUT_DIR, f"shorts_raw_{DATE_TAG}.mp4")
+    # 쇼츠는 확대 효과 및 효과음 모두 제거 (cuts=None)
     render_scene_mp4(sh_frames, sh_segments, sh_dur, sh_fast_wav, sh_raw_mp4, f"{sh_prefix}_concat.txt",
-                     cuts=cut_times(sh_segments, sh_slides, every_sub=True))
+                     cuts=None)
     sh_final_mp4 = mix_bgm_into_video(sh_raw_mp4, os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4"), bgm_path)
 
     long_final_mp4 = normalize_loudness(long_final_mp4, os.path.join(OUTPUT_DIR, f"long_loud_{DATE_TAG}.mp4"))
