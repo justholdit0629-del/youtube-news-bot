@@ -63,7 +63,7 @@ ACCENT_GREEN = (15, 118, 110)       # #0F766E
 CARD_WHITE = (255, 255, 255)
 CARD_BORDER = (214, 204, 186)
 
-# 고대비 4종 썸네일 테마 (캐릭터 없이 초대형 2줄 + 아이콘 엠블럼)
+# 고대비 4종 썸네일 테마
 THUMB_THEMES = {
     "crisis": {
         "center": (86, 18, 24),
@@ -98,6 +98,8 @@ THUMB_THEMES = {
         "border": (244, 63, 94),
     },
 }
+
+THUMB_LAYOUTS = ("split_right", "bottom_heavy", "quote_slash", "top_banner")
 
 # 내 프로필: AI는 여기 적힌 사실만 '내 이야기'로 말할 수 있음
 MY_PROFILE = os.environ.get("MY_PROFILE", "").strip() or """- 40대 직장인, 두 아이의 부모
@@ -618,10 +620,10 @@ ICON_KEYWORDS = [
     ("grocery.png", ("물가", "장바구니", "식비", "마트", "인플레", "밥상", "외식")),
     ("salary.png", ("월급", "연봉", "임금", "직장인", "보너스", "소득")),
     ("tax.png", ("세금", "연말정산", "종부세", "양도세", "과세", "국세")),
-    ("real_estate.png", ("집값", "부동산", "아파트", "전세", "월세", "청약", "분양")),
+    ("real_estate.png", ("집값", "부동산", "아파트", "전세", "월세", "청약", "분양", "리츠")),
     ("utility_bill.png", ("전기", "가스", "난방", "공과금", "요금")),
     ("wallet_alert.png", ("지갑", "생활비", "적자", "비상", "파산", "부담", "부도")),
-    ("stock_up.png", ("급등", "폭등", "상승", "랠리", "최고치", "불장", "반등")),
+    ("stock_up.png", ("급등", "폭등", "상승", "랠리", "최고치", "불장", "반등", "상한가")),
     ("stock_down.png", ("급락", "폭락", "하락", "하락장", "조정", "손실", "매도")),
     ("volatility.png", ("급등락", "변동성", "롤러코스터", "출렁", "혼조")),
     ("fx_dollar.png", ("환율", "달러", "원화", "엔화", "외환", "킹달러")),
@@ -688,13 +690,13 @@ def enrich_steps_with_illustrations(cards: list[dict], category: str, prefix: st
 
 
 # ============================================================
-# 6. 대본 + 인포그래픽 카드 덱 동시 생성 (터진 영상 3패턴 + 초반 10초 연동)
+# 6. 대본 + 인포그래픽 카드 덱 동시 생성 (터진 영상 3패턴 + 실전 해결책)
 # ============================================================
 def _fallback_cards(category: str, subtitle: str, narration: str) -> list[dict]:
     sents = split_subtitles(narration, max_chars=24)
     p1 = sents[0] if len(sents) > 0 else f"{category} 핵심 배경"
     p2 = sents[len(sents) // 2] if len(sents) > 1 else "내 지갑과 생활에 미치는 영향"
-    p3 = sents[-1] if len(sents) > 2 else "앞으로 꼭 체크할 포인트"
+    p3 = sents[-1] if len(sents) > 2 else "오늘 당장 확인할 실전 기준"
     return [
         {
             "type": "twist",
@@ -717,7 +719,7 @@ def _fallback_cards(category: str, subtitle: str, narration: str) -> list[dict]:
         },
         {
             "type": "check",
-            "title": "오늘 꼭 기억할 포인트",
+            "title": "오늘 당장 체크할 실전 기준",
             "items": [p1[:26], p2[:26], p3[:26]],
         },
     ]
@@ -768,7 +770,7 @@ def _normalize_cards(raw_cards, category: str, subtitle: str, narration: str) ->
                 if big_t:
                     valid.append({"type": "stat", "eyebrow": eyebrow, "big_text": big_t, "caption": cap})
             elif ctype == "check":
-                title = str(c.get("title") or "핵심 요약 체크").strip()[:28]
+                title = str(c.get("title") or "오늘 당장 체크할 기준").strip()[:28]
                 items = [str(x).strip()[:30] for x in (c.get("items") or []) if str(x).strip()][:3]
                 if len(items) >= 2:
                     valid.append({"type": "check", "title": title, "items": items})
@@ -853,6 +855,15 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   5. **초반 5~10초 핵심 답변 (매우 중요):** 롱폼 1번 장면(`경제`)의 첫 1~2문장과 쇼츠의 첫 1~2문장 안에서, 각 제목이 비워둔 빈칸의 핵심 답을 바로 시원하게 말하며 시작하세요.
   6. `thumbnail_theme`은 오늘 메인 사건의 분위기에 맞춰 반드시 `"crisis"`, `"tech"`, `"money"`, `"global"` 중 1개를 고르세요. (기본 추천: `"{default_thumb_theme}"`)
 
+[실전 해결책·행동 가이드 규칙 — 필수]
+- **"지켜봐야 해", "걱정돼", "잘 풀렸으면 좋겠어", "꼼꼼히 따져봐야 해" 같은 막연한 감상·원론으로 끝내지 마세요.**
+- 모든 장면(특히 경제·IT·국제·정치·쇼츠)의 마지막 2~3문장과 `check` 카드에는 시청자가 오늘 바로 써먹을 수 있는 **구체적인 판단 기준이나 생활 대처법 1~2가지**를 반드시 넣으세요.
+- 예시:
+  - 금리·대출 이슈 → "변동금리 대출이 있다면 대환 금리와 중도상환수수료 조건부터 확인해 봐"
+  - 물가·환율 이슈 → "환율이 출렁일 땐 해외 결제나 환전을 한 번에 하지 말고 나눠서 대응하는 게 안전해"
+  - 증시·IT·리츠·부동산 이슈 → "종목 추천 대신, 기사에서 꼭 확인해야 할 핵심 지표 2가지(예: 배당수익률 vs 내 대출금리, 공실률, 실제 영업이익, 빅테크 설비투자, 착공 예산 확정 여부)"
+- 단, 특정 종목·상품의 매수/매도 지시나 목표가·수익 보장은 절대 금지합니다.
+
 [편성 및 10분 분량 원칙]
 - 순서: 경제·증시(국내+영문 글로벌 경제) → IT·반도체 → 국제 → 정치 → 사회 → 연예
 - **지수·숫자 낭독 금지 (매우 중요):**
@@ -861,19 +872,18 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   - 본문 전체에서도 소수점이 들어간 복잡한 숫자(예: 100.0, 2,599.53)는 쓰지 말고, 꼭 필요한 큰 금액만 "약 230조 원", "3퍼센트대"처럼 읽기 쉽게 풀어서 쓰세요.
 - **경제 장면(국내+글로벌 통합 해설):**
   - 첫 1~2문장(5~10초): 롱폼 제목에서 던진 메인 사건의 핵심 답을 바로 말하며 시작하세요.
-  - `[영문 글로벌 경제]` 외신 헤드라인 중 핵심 이슈 1~2개를 자연스러운 한국어로 번역·해설해 내 대출·생활비와 연결 지어 설명하세요. (영어 원문을 그대로 읽지 말고 반드시 쉬운 한국어로 풀어서 말하세요.)
+  - `[영문 글로벌 경제]` 외신 헤드라인 중 핵심 이슈 1~2개를 자연스러운 한국어로 번역·해설해 내 대출·생활비와 연결 짓고, 마지막엔 구체적인 대응 기준을 제시하세요.
 - **장면별 목표 분량(공백 포함, 1.3배속 약 10분 달성용):**
   - 경제: **1,500~1,800자** (국내 + 영문 글로벌 경제 번역 해설 포함)
   - IT·국제·정치·사회: **각 800~950자**
   - 연예: **550~700자** ("내일 같이 볼 것" 한 문장으로 마무리)
   - 쇼츠 narration: **280~350자**
-- 카드 개수: 경제는 **5개**, 나머지는 **4개** (모든 장면에 "steps" 카드 최소 1개 포함).
-- 종목 추천·목표가·매수/매도 시점 단정·수익 보장 표현은 금지합니다.
+- 카드 개수: 경제는 **5개**, 나머지는 **4개** (모든 장면에 "steps" 카드와 실전 행동 가이드용 "check" 카드 포함).
 
 [쇼츠 원칙 — 롱폼과 다른 경제/산업 이슈]
 - category는 "경제"입니다.
 - 롱폼 메인 기사와 **겹치지 않는** 오늘의 또 다른 강력한 경제·글로벌·산업 기사를 선택하세요.
-- `title`(25자 이내)과 `hook_text`(16자 이내)에 구체적 대상(기업·국가·현장)을 넣고, `narration` 첫 1~2문장(5~10초) 안에 핵심 답을 바로 말하세요. 지수 숫자·소수점 금지, '댓글 링크' 언급 금지.
+- `title`(25자 이내)과 `hook_text`(16자 이내)에 구체적 대상(기업·국가·현장)을 넣고, `narration`은 **첫 1~2문장 핵심 답변 → 이면의 이유 → 마지막 1~2문장 구체적 확인 기준/대처법** 순으로 구성하세요. 지수 숫자·소수점 금지, '댓글 링크' 언급 금지.
 
 [작성 원칙]
 1. 말투(매우 중요): 친한 선배가 말하듯 **공손한 반말**로 쓰세요. ('~했대', '~인 거지', '같이 보자')
@@ -899,10 +909,10 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     - "steps": {{"type": "steps", "title": "카드 묶음 제목 (16자 이내)", "items": ["1번 핵심 (18자 이내)", "2번 핵심 (18자 이내)", "3번 핵심 (18자 이내)"]}}
     - "compare": {{"type": "compare", "title": "비교 제목 (18자 이내)", "left_label": "왼쪽 라벨 (8자 이내)", "left_text": "왼쪽 내용 (20자 이내)", "right_label": "오른쪽 라벨 (8자 이내)", "right_text": "오른쪽 내용 (20자 이내)", "symbol": "VS 또는 ≠"}}
     - "stat": {{"type": "stat", "eyebrow": "위쪽 보조 설명 (18자 이내)", "big_text": "초대형 핵심 키워드 (8자 이내)", "caption": "아래쪽 한 줄 해설 (24자 이내)"}}
-    - "check": {{"type": "check", "title": "핵심 체크 제목 (18자 이내)", "items": ["체크 1 (22자 이내)", "체크 2 (22자 이내)", "체크 3 (22자 이내)"]}}
+    - "check": {{"type": "check", "title": "오늘 당장 확인할 실전 기준 (18자 이내)", "items": ["구체적 확인/행동 1 (22자 이내)", "구체적 확인/행동 2 (22자 이내)", "구체적 확인/행동 3 (22자 이내)"]}}
 5. 썸네일 문구(제목과 겹치지 않는 강렬한 2줄 카피):
   - thumbnail_theme: "crisis" | "tech" | "money" | "global" 중 택1
-  - thumbnail_top: 좌상단 짧은 뱃지 문구 (8자 이내, 예: 월가 긴급 경고)
+  - thumbnail_top: 짧은 뱃지/배너 문구 (8자 이내, 예: 월가 긴급 경고)
   - thumbnail_line1: 초대형 1번째 줄 (공백 포함 6~10자, 따옴표 대사 또는 충격 사실)
   - thumbnail_line2: 초대형 2번째 줄 (공백 포함 6~10자, 결정타/반전)
 6. emotion 값은 반드시 다음 5개 중 하나만 사용하세요: neutral, happy, angry, sad, surprised
@@ -921,14 +931,14 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
       "category": "경제",
       "subtitle": "오프닝 화면에 뜰 굵은 장면 제목 (22자 이내)",
       "emotion": "neutral",
-      "narration": "첫 5~10초 안에 제목 빈칸의 답을 바로 말하고 이어가는 쉬운 해설 (공손한 반말)",
+      "narration": "첫 5~10초 핵심 답변 -> 쉬운 해설 -> 마지막 구체적 확인 기준/대처법 (공손한 반말)",
       "my_line": "내 한마디",
       "cards": [
         {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
         {{"type": "steps", "title": "...", "items": ["...", "...", "..."]}},
         {{"type": "compare", "title": "...", "left_label": "...", "left_text": "...", "right_label": "...", "right_text": "...", "symbol": "≠"}},
         {{"type": "stat", "eyebrow": "...", "big_text": "...", "caption": "..."}},
-        {{"type": "check", "title": "...", "items": ["...", "...", "..."]}}
+        {{"type": "check", "title": "오늘 당장 확인할 기준", "items": ["...", "...", "..."]}}
       ]
     }}
   ],
@@ -938,12 +948,12 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     "description": "쇼츠 설명글 (풀버전 안내 포함)",
     "hook_text": "쇼츠 썸네일/오프닝용 강렬한 2줄 문구 (16자 이내)",
     "emotion": "surprised",
-    "narration": "첫 5~10초 안에 쇼츠 제목 빈칸의 답을 바로 말하는 해설 (공손한 반말)",
+    "narration": "첫 5~10초 핵심 답변 -> 이유 -> 구체적 확인 기준/대처법 (공손한 반말)",
     "my_line": "내 한마디",
     "cards": [
       {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
       {{"type": "compare", "title": "...", "left_label": "...", "left_text": "...", "right_label": "...", "right_text": "...", "symbol": "VS"}},
-      {{"type": "check", "title": "...", "items": ["...", "...", "..."]}}
+      {{"type": "check", "title": "지금 확인할 2가지", "items": ["...", "...", "..."]}}
     ]
   }}
 }}
@@ -1117,7 +1127,7 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
     prompt = f"""당신은 깐깐한 팩트체커입니다. 아래 [근거]만 사용해 [대본]을 검사하세요. 당신의 기억은 근거가 아닙니다.
 영문 헤드라인을 한국어로 자연스럽게 번역·요약한 것은 정상입니다.
 문제로 볼 것: 근거에 없는 사건·발언·원인 설명, 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
-기사에 없는 '큰손 매도·급변·손절' 과장, '내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 질문은 문제가 아닙니다.
+기사에 없는 '큰손 매도·급변·손절' 과장, '내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 생활 대처 기준, 질문은 문제가 아닙니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -1917,7 +1927,7 @@ def render_infographic_frames(
 
 
 # ============================================================
-# 9. 고대비 4종 테마 썸네일 엔진 (캐릭터 없음 · 아이콘 엠블럼 · 초대형 2줄)
+# 9. 4가지 레이아웃 x 4가지 컬러 썸네일 엔진 (템플릿 반복 방지)
 # ============================================================
 def _create_themed_thumb_bg(width: int, height: int, theme_key: str) -> Image.Image:
     t = THUMB_THEMES.get(theme_key, THUMB_THEMES["crisis"])
@@ -1932,7 +1942,6 @@ def _create_themed_thumb_bg(width: int, height: int, theme_key: str) -> Image.Im
             px[x, y] = _lerp_color(t["center"], t["edge"], dist ** 1.15)
     bg = grad.resize((width, height), resample=Image.BICUBIC).convert("RGBA")
 
-    # 은은한 대각선 그리드/광선 텍스처로 깊이감 추가
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
     for i in range(-height, width + height, 110):
@@ -1941,11 +1950,9 @@ def _create_themed_thumb_bg(width: int, height: int, theme_key: str) -> Image.Im
 
 
 def _paste_icon_emblem(img: Image.Image, icon_path: str | None, cx: int, cy: int, radius: int, ring_rgb: tuple[int, int, int]):
-    """로컬 아이콘을 깔끔한 원형 화이트 엠블럼 안에 배치 (배경 경계 아티팩트 제로)"""
     if not icon_path or not os.path.exists(icon_path):
         return
     try:
-        # 은은한 그림자
         pad = 30
         sh_size = (radius * 2 + pad * 2, radius * 2 + pad * 2)
         sh = Image.new("RGBA", sh_size, (0, 0, 0, 0))
@@ -1972,10 +1979,10 @@ def _paste_icon_emblem(img: Image.Image, icon_path: str | None, cx: int, cy: int
         print(f"[경고] 썸네일 아이콘 엠블럼 합성 건너뜀: {e}")
 
 
-def _fit_single_line(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_size: int = 158, min_size: int = 72):
+def _fit_single_line(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_size: int = 158, min_size: int = 68):
     clean = " ".join(str(text or "").split())
     for fsize in range(max_size, min_size - 1, -4):
-        sw = max(10, fsize // 9)
+        sw = max(9, fsize // 9)
         font = load_korean_font(fsize)
         bb = draw.textbbox((0, 0), clean, font=font, stroke_width=sw)
         tw = bb[2] - bb[0]
@@ -1988,6 +1995,11 @@ def _fit_single_line(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_size:
     return font, sw, bb[2] - bb[0], bb[3] - bb[1], bb
 
 
+def _draw_stroked_text(draw, x, y, text, font, fill, sw, shadow=(7, 8)):
+    draw.text((x + shadow[0], y + shadow[1]), text, font=font, fill=(0, 0, 0, 220), stroke_width=sw, stroke_fill=(0, 0, 0, 220))
+    draw.text((x, y), text, font=font, fill=fill, stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+
+
 def make_thumbnail(
     top_text: str,
     line1_text: str,
@@ -1995,69 +2007,103 @@ def make_thumbnail(
     out_path: str,
     theme_key: str = "crisis",
     match_hint: str = "",
-) -> str:
+    layout_key: str | None = None,
+) -> tuple[str, str]:
     w, h = 1280, 720
     t = THUMB_THEMES.get(theme_key, THUMB_THEMES["crisis"])
+    if layout_key not in THUMB_LAYOUTS:
+        idx = (datetime.now(KST).timetuple().tm_yday + datetime.now(KST).hour // 6) % len(THUMB_LAYOUTS)
+        layout_key = THUMB_LAYOUTS[idx]
+
     img = _create_themed_thumb_bg(w, h, theme_key)
-
-    # 우측 상단에 주제 맞춤형 로컬 아이콘 엠블럼 배치
     icon_path = pick_local_illustration(f"{match_hint} {line1_text} {line2_text}", "경제")
-    _paste_icon_emblem(img, icon_path, cx=1055, cy=195, radius=132, ring_rgb=t["badge"])
-
-    # 하단 가독성용 다크 스크림
-    scrim = Image.new("RGBA", (1, h), (0, 0, 0, 0))
-    spx = scrim.load()
-    grad_start = int(h * 0.34)
-    for y in range(h):
-        if y < grad_start:
-            a = 0
-        else:
-            ratio = (y - grad_start) / max(h - grad_start - 1, 1)
-            a = int(235 * (ratio ** 1.25))
-        spx[0, y] = (4, 6, 10, a)
-    scrim = scrim.resize((w, h), resample=Image.BILINEAR)
-    img = Image.alpha_composite(img, scrim)
-
     draw = ImageDraw.Draw(img)
 
-    # 좌측 상단 고대비 뱃지
-    if top_text and top_text.strip():
-        tf = load_korean_font(48)
-        t_clean = top_text.strip()
-        tbb = draw.textbbox((0, 0), t_clean, font=tf)
-        pw = min(780, (tbb[2] - tbb[0]) + 64)
-        ph = (tbb[3] - tbb[1]) + 34
-        bx0, by0 = 60, 56
-        draw.rounded_rectangle(
-            [(bx0, by0), (bx0 + pw, by0 + ph)],
-            radius=20,
-            fill=(t["badge"][0], t["badge"][1], t["badge"][2], 255),
-        )
-        _draw_centered_text(draw, (bx0, by0, bx0 + pw, by0 + ph), t_clean, tf, (255, 255, 255, 255))
+    if layout_key == "split_right":
+        # 1) 우측 사선 컬러 패널 + 좌측 초대형 2줄 텍스트
+        draw.polygon([(830, 0), (w, 0), (w, h), (740, h)], fill=(t["badge"][0], t["badge"][1], t["badge"][2], 230))
+        _paste_icon_emblem(img, icon_path, cx=1030, cy=360, radius=165, ring_rgb=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
 
-    # 하단 초대형 2줄 텍스트 (캐릭터 공간까지 활용해 1.4배 확대)
-    max_text_w = w - 120
-    f1, sw1, w1, h1, bb1 = _fit_single_line(draw, line1_text, max_w=max_text_w, max_size=148, min_size=72)
-    f2, sw2, w2, h2, bb2 = _fit_single_line(draw, line2_text, max_w=max_text_w, max_size=160, min_size=72)
+        if top_text and top_text.strip():
+            tf = load_korean_font(44)
+            t_clean = top_text.strip()
+            tbb = draw.textbbox((0, 0), t_clean, font=tf)
+            pw = min(680, (tbb[2] - tbb[0]) + 56)
+            ph = (tbb[3] - tbb[1]) + 28
+            draw.rounded_rectangle([(56, 70), (56 + pw, 70 + ph)], radius=16, fill=(255, 255, 255, 245))
+            _draw_centered_text(draw, (56, 70, 56 + pw, 70 + ph), t_clean, tf, (18, 20, 26, 255))
 
-    gap = 26
-    y2 = h - 54 - h2
-    y1 = y2 - gap - h1
+        f1, sw1, _, h1, bb1 = _fit_single_line(draw, line1_text, max_w=700, max_size=132, min_size=64)
+        f2, sw2, _, h2, bb2 = _fit_single_line(draw, line2_text, max_w=700, max_size=142, min_size=64)
+        y1 = 230
+        y2 = y1 + h1 + 36
+        _draw_stroked_text(draw, 56 - bb1[0], y1 - bb1[1], line1_text, f1, t["line1"] + (255,), sw1)
+        _draw_stroked_text(draw, 56 - bb2[0], y2 - bb2[1], line2_text, f2, t["line2"] + (255,), sw2)
 
-    x1_draw = (w - w1) // 2 - bb1[0]
-    y1_draw = y1 - bb1[1]
-    draw.text((x1_draw + 8, y1_draw + 9), line1_text, font=f1, fill=(0, 0, 0, 225), stroke_width=sw1, stroke_fill=(0, 0, 0, 225))
-    draw.text((x1_draw, y1_draw), line1_text, font=f1, fill=t["line1"] + (255,), stroke_width=sw1, stroke_fill=(0, 0, 0, 255))
+    elif layout_key == "top_banner":
+        # 2) 상단 전체 경고 배너 + 우하단 아이콘 + 좌측 초대형 2줄
+        banner_h = 124
+        draw.rectangle([(0, 0), (w, banner_h)], fill=t["badge"] + (255,))
+        b_txt = (top_text or "오늘의 핵심 이슈").strip()
+        _draw_centered_text(draw, (40, 0, w - 40, banner_h), b_txt, load_korean_font(62), (255, 255, 255, 255))
 
-    x2_draw = (w - w2) // 2 - bb2[0]
-    y2_draw = y2 - bb2[1]
-    draw.text((x2_draw + 8, y2_draw + 9), line2_text, font=f2, fill=(0, 0, 0, 225), stroke_width=sw2, stroke_fill=(0, 0, 0, 225))
-    draw.text((x2_draw, y2_draw), line2_text, font=f2, fill=t["line2"] + (255,), stroke_width=sw2, stroke_fill=(0, 0, 0, 255))
+        _paste_icon_emblem(img, icon_path, cx=1050, cy=460, radius=155, ring_rgb=t["badge"])
+        draw = ImageDraw.Draw(img)
 
-    border_rgb = t["border"]
-    draw.rectangle([(0, 0), (w - 1, h - 1)], outline=(border_rgb[0], border_rgb[1], border_rgb[2], 255), width=16)
+        f1, sw1, _, h1, bb1 = _fit_single_line(draw, line1_text, max_w=780, max_size=138, min_size=68)
+        f2, sw2, _, h2, bb2 = _fit_single_line(draw, line2_text, max_w=780, max_size=148, min_size=68)
+        y1 = 225
+        y2 = y1 + h1 + 38
+        _draw_stroked_text(draw, 60 - bb1[0], y1 - bb1[1], line1_text, f1, t["line1"] + (255,), sw1)
+        _draw_stroked_text(draw, 60 - bb2[0], y2 - bb2[1], line2_text, f2, t["line2"] + (255,), sw2)
+
+    elif layout_key == "quote_slash":
+        # 3) 매거진/속보 스타일: 좌상단 대형 강조바 + 우상단 아이콘 + 하단 2줄
+        draw.rectangle([(56, 62), (76, 210)], fill=t["line2"] + (255,))
+        if top_text and top_text.strip():
+            draw.text((104, 72), top_text.strip(), font=load_korean_font(54), fill=t["line2"] + (255,))
+        draw.text((104, 144), CHANNEL_NAME, font=load_korean_font(36), fill=(215, 222, 232, 230))
+
+        _paste_icon_emblem(img, icon_path, cx=1065, cy=185, radius=128, ring_rgb=t["line2"])
+        draw = ImageDraw.Draw(img)
+
+        f1, sw1, w1, h1, bb1 = _fit_single_line(draw, line1_text, max_w=w - 120, max_size=146, min_size=70)
+        f2, sw2, w2, h2, bb2 = _fit_single_line(draw, line2_text, max_w=w - 120, max_size=156, min_size=70)
+        y2 = h - 68 - h2
+        y1 = y2 - 28 - h1
+
+        # 2번째 줄 뒤 강렬한 강조 박스
+        pad_x, pad_y = 28, 14
+        bx0 = max(36, (w - w2) // 2 - pad_x)
+        bx1 = min(w - 36, (w + w2) // 2 + pad_x)
+        draw.rounded_rectangle([(bx0, y2 - pad_y), (bx1, y2 + h2 + pad_y)], radius=18, fill=t["badge"] + (245,))
+        _draw_stroked_text(draw, (w - w1) // 2 - bb1[0], y1 - bb1[1], line1_text, f1, (255, 255, 255, 255), sw1)
+        _draw_stroked_text(draw, (w - w2) // 2 - bb2[0], y2 - bb2[1], line2_text, f2, (255, 255, 255, 255), sw2)
+
+    else:
+        # 4) bottom_heavy: 상단 중앙 아이콘 + 하단 초대형 2줄
+        _paste_icon_emblem(img, icon_path, cx=w // 2, cy=195, radius=132, ring_rgb=t["badge"])
+        draw = ImageDraw.Draw(img)
+
+        if top_text and top_text.strip():
+            tf = load_korean_font(42)
+            t_clean = top_text.strip()
+            tbb = draw.textbbox((0, 0), t_clean, font=tf)
+            pw = min(460, (tbb[2] - tbb[0]) + 48)
+            ph = (tbb[3] - tbb[1]) + 26
+            draw.rounded_rectangle([(52, 48), (52 + pw, 48 + ph)], radius=18, fill=t["badge"] + (255,))
+            _draw_centered_text(draw, (52, 48, 52 + pw, 48 + ph), t_clean, tf, (255, 255, 255, 255))
+
+        f1, sw1, w1, h1, bb1 = _fit_single_line(draw, line1_text, max_w=w - 110, max_size=148, min_size=70)
+        f2, sw2, w2, h2, bb2 = _fit_single_line(draw, line2_text, max_w=w - 110, max_size=158, min_size=70)
+        y2 = h - 54 - h2
+        y1 = y2 - 24 - h1
+        _draw_stroked_text(draw, (w - w1) // 2 - bb1[0], y1 - bb1[1], line1_text, f1, t["line1"] + (255,), sw1)
+        _draw_stroked_text(draw, (w - w2) // 2 - bb2[0], y2 - bb2[1], line2_text, f2, t["line2"] + (255,), sw2)
+
     img.convert("RGB").save(out_path, format="JPEG", quality=95)
-    return out_path
+    return out_path, layout_key
 
 
 def make_shorts_thumbnail(hook: str, category: str, theme_key: str, match_hint: str, out_path: str) -> str:
@@ -2082,8 +2128,6 @@ def make_shorts_thumbnail(hook: str, category: str, theme_key: str, match_hint: 
         stroke_fill=(0, 0, 0, 255),
     )
 
-    border_rgb = t["border"]
-    draw.rectangle([(0, 0), (w - 1, h - 1)], outline=(border_rgb[0], border_rgb[1], border_rgb[2], 255), width=22)
     img.convert("RGB").save(out_path, format="JPEG", quality=94)
     return out_path
 
@@ -2472,7 +2516,7 @@ def main():
     theme_keys = list(THUMB_THEMES.keys())
     sh_theme = theme_keys[(theme_keys.index(pkg["thumbnail_theme"]) + 1) % len(theme_keys)]
 
-    thumb_path = make_thumbnail(
+    thumb_path, used_layout = make_thumbnail(
         pkg["thumbnail_top"],
         pkg["thumbnail_line1"],
         pkg["thumbnail_line2"],
@@ -2526,7 +2570,7 @@ def main():
         msg_parts.extend(
             [
                 f"<b>롱폼:</b> {html.escape(long_title)}",
-                f"썸네일 ({html.escape(pkg['thumbnail_theme'])}): {html.escape(long_thumb_status)}",
+                f"썸네일 ({html.escape(pkg['thumbnail_theme'])}/{html.escape(used_layout)}): {html.escape(long_thumb_status)}",
                 f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{long_id}/edit')}",
                 f"미리보기: {_url(('youtu', 'be'), f'/{long_id}')}",
                 "",
