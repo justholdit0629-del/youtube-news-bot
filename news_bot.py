@@ -916,6 +916,10 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
 - 롱폼 메인 기사와 **겹치지 않는** 오늘의 또 다른 강력한 경제·글로벌·산업 기사를 선택하세요.
 - `title`(25자 이내)과 `hook_text`(16자 이내)에 구체적 대상(기업·국가·현장)을 넣고, `narration` 첫 1~2문장(5~10초) 안에 핵심 답을 바로 말하세요. 지수 숫자·소수점 금지, '댓글 링크' 언급 금지.
 
+[배경 사진 검색어 — 장면마다, 쇼츠에도]
+- "photo_subject": 뉴스 속 실제 장소·건물·제품의 영문 이름 (예: 형식만 참고 "[company] headquarters"). 마땅한 게 없으면 빈 문자열. 사람 이름은 절대 쓰지 마세요.
+- "photo_query": 분위기 사진용 영문 검색어 2~4단어 (장소·사물 위주, 얼굴 클로즈업 피하기, 한국 장면이면 Korea 포함)
+
 [작성 원칙]
 1. 말투(매우 중요): 친한 선배가 말하듯 **공손한 반말**로 쓰세요. ('~했대', '~인 거지', '같이 보자')
   - '자, 여러분'으로 시작하지 말고, 각 장면 첫 문장은 바로 질문이나 핵심 사실로 시작하세요.
@@ -964,6 +968,8 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
       "emotion": "neutral",
       "narration": "첫 5~10초 안에 제목 빈칸의 답을 바로 말하고 이어가는 쉬운 해설 (공손한 반말)",
       "my_line": "내 한마디",
+      "photo_subject": "",
+      "photo_query": "Korea apartment buildings",
       "cards": [
         {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
         {{"type": "steps", "title": "...", "items": ["...", "...", "..."]}},
@@ -981,6 +987,8 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     "emotion": "surprised",
     "narration": "첫 5~10초 안에 쇼츠 제목 빈칸의 답을 바로 말하는 해설 (공손한 반말)",
     "my_line": "내 한마디",
+    "photo_subject": "",
+    "photo_query": "semiconductor factory",
     "cards": [
       {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
       {{"type": "compare", "title": "...", "left_label": "...", "left_text": "...", "right_label": "...", "right_text": "...", "symbol": "VS"}},
@@ -1026,6 +1034,8 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
         normalized_scenes.append(
             {
                 "my_line": my_line,
+                "photo_subject": str(sc.get("photo_subject") or "").strip()[:60],
+                "photo_query": str(sc.get("photo_query") or "").strip()[:60],
                 "category": cat,
                 "subtitle": subtitle,
                 "emotion": emotion,
@@ -1076,6 +1086,8 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
             "title": str(shorts.get("title") or f"{TODAY_STR} 핵심 뉴스 한눈에").strip(),
             "description": str(shorts.get("description") or "전체 내용은 풀버전에서 확인하세요.").strip(),
             "hook_text": sh_hook,
+            "photo_subject": str(shorts.get("photo_subject") or "").strip()[:60],
+            "photo_query": str(shorts.get("photo_query") or "").strip()[:60],
             "emotion": sh_emotion,
             "narration": sh_narration,
             "my_line": re.sub(r"[*_#`]+", "", str(shorts.get("my_line") or "")).strip()[:90],
@@ -1103,7 +1115,7 @@ def _script_texts(pkg: dict) -> list[tuple[str, str]]:
         if isinstance(v, str):
             return [v]
         if isinstance(v, dict):
-            return [t for k, x in v.items() if k not in ("type", "symbol", "emotion", "category") for t in flat(x)]
+            return [t for k, x in v.items() if k not in ("type", "symbol", "emotion", "category", "photo_subject", "photo_query") for t in flat(x)]
         if isinstance(v, list):
             return [t for x in v for t in flat(x)]
         return []
@@ -1270,6 +1282,166 @@ def speed_up_audio(in_mp3: str, out_wav: str, speed: float = AUDIO_SPEED) -> str
 # ============================================================
 # 8. 크림 인포그래픽 카드 렌더링 엔진 (초굵은 폰트 + 로컬 40장 그림)
 # ============================================================
+# ============================================================
+# 8-0. 실사 배경: 내 사진 -> 위키미디어 커먼즈 -> Pixabay -> (없으면) 일러스트
+# ============================================================
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+PHOTOS_DIR = os.path.join(ASSETS_DIR, "photos")
+PHOTO_UA = {"User-Agent": "FactCheckNewsBot/1.0 (personal YouTube news bot)"}
+CURRENT_PHOTO = None          # {"path", "label", "credit"}
+USED_PHOTOS = set()
+
+
+def _save_photo(url: str, out_path: str) -> bool:
+    resp = requests.get(url, headers=PHOTO_UA, timeout=30)
+    resp.raise_for_status()
+    Image.open(io.BytesIO(resp.content)).convert("RGB").save(out_path, "JPEG", quality=92)
+    return True
+
+
+def _local_photo(words: str):
+    """assets/photos/ 파일 이름이 검색어에 들어 있으면 우선 사용 (예: 삼성.jpg, apartment.jpg)"""
+    if not os.path.isdir(PHOTOS_DIR):
+        return None
+    low = words.lower()
+    for f in sorted(os.listdir(PHOTOS_DIR)):
+        stem, ext = os.path.splitext(f)
+        path = os.path.join(PHOTOS_DIR, f)
+        key = re.sub(r"[_ -]?\d+$", "", stem).lower()
+        if ext.lower() in (".jpg", ".jpeg", ".png") and len(key) >= 2 and key in low and path not in USED_PHOTOS:
+            Image.open(path).verify()
+            USED_PHOTOS.add(path)
+            return {"path": path, "label": "자료 사진", "credit": ""}
+    return None
+
+
+def _commons_photo(subject: str, out_path: str):
+    """위키미디어 커먼즈: CC0·퍼블릭도메인·CC BY 만 사용 (비상업·변경금지·SA 제외)"""
+    if not subject:
+        return None
+    resp = requests.get(
+        _url(("commons", "wikimedia", "org"), "/w/api.php"),
+        params={
+            "action": "query", "format": "json", "generator": "search",
+            "gsrsearch": f"{subject} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": 10,
+            "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1920,
+        },
+        headers=PHOTO_UA, timeout=20,
+    )
+    resp.raise_for_status()
+    pages = (resp.json().get("query") or {}).get("pages") or {}
+    words = [w for w in subject.lower().split() if len(w) > 2]
+    for page in sorted(pages.values(), key=lambda x: x.get("index", 99)):
+        info = (page.get("imageinfo") or [{}])[0]
+        meta = info.get("extmetadata") or {}
+        get = lambda k: re.sub(r"<[^>]+>", "", str((meta.get(k) or {}).get("value", ""))).strip()
+        lic = get("LicenseShortName")
+        ok = re.match(r"(?i)^(cc0|public domain|cc by \d)", lic)
+        title = page.get("title", "")
+        if (not ok or get("Restrictions") or title in USED_PHOTOS
+                or info.get("mime") not in ("image/jpeg", "image/png")
+                or info.get("width", 0) < 1280 or info.get("width", 0) < info.get("height", 1)
+                or not any(w in title.lower() for w in words)):
+            continue
+        _save_photo(info.get("thumburl") or info["url"], out_path)
+        USED_PHOTOS.add(title)
+        author = get("Artist")[:40] or "Wikimedia Commons"
+        return {
+            "path": out_path,
+            "label": f"자료 사진 · {author} / {lic}",
+            "credit": f"{author} / {lic} / {info.get('descriptionurl', '')}",
+        }
+    return None
+
+
+def _pixabay_search(query: str, orientation: str) -> list:
+    """Pixabay 규정에 따라 검색 결과를 24시간 저장해 재사용"""
+    cache_path = os.path.join(ASSETS_DIR, "pixabay_cache.json")
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    cache = {k: v for k, v in cache.items() if time.time() - v.get("at", 0) < 86400}
+    key = f"{query}|{orientation}"
+    if key not in cache:
+        resp = requests.get(
+            _url(("pixabay", "com"), "/api/"),
+            params={
+                "key": PIXABAY_API_KEY, "q": query[:100], "image_type": "photo",
+                "orientation": orientation, "safesearch": "true", "per_page": 20,
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        cache[key] = {"at": time.time(), "hits": resp.json().get("hits", [])}
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    return cache[key]["hits"]
+
+
+def _pixabay_photo(query: str, out_path: str, portrait: bool):
+    if not (PIXABAY_API_KEY and query):
+        return None
+    hits = _pixabay_search(query, "vertical" if portrait else "horizontal")
+    hits = [x for x in hits if x.get("id") not in USED_PHOTOS]
+    if not hits:
+        return None
+    pick = hits[datetime.now(KST).timetuple().tm_yday % min(len(hits), 5)]
+    _save_photo(pick["largeImageURL"], out_path)
+    USED_PHOTOS.add(pick["id"])
+    return {
+        "path": out_path,
+        "label": "자료 화면 · Pixabay",
+        "credit": f"{pick.get('user', '')} / Pixabay / {pick.get('pageURL', '')}",
+    }
+
+
+def find_photo(subject: str, query: str, out_path: str, portrait: bool = False):
+    """실패하면 None -> 기존 카드+일러스트 화면 그대로 사용"""
+    steps = (
+        ("내 사진", lambda: _local_photo(f"{subject} {query}")),
+        ("커먼즈", lambda: _commons_photo(subject, out_path)),
+        ("Pixabay", lambda: _pixabay_photo(query, out_path, portrait)),
+    )
+    for name, step in steps:
+        try:
+            found = step()
+            if found:
+                print(f"[사진] {name}: {subject or query}")
+                return found
+        except Exception as e:
+            msg = str(e).replace(PIXABAY_API_KEY, "***") if PIXABAY_API_KEY else str(e)
+            print(f"[경고] {name} 사진 실패: {msg[:120]}")
+    print(f"[사진] 없음, 일러스트 화면 사용: {subject or query}")
+    return None
+
+
+def photo_background(path: str, width: int, height: int, dim: int = 80) -> Image.Image:
+    img = ImageOps.fit(Image.open(path).convert("RGB"), (width, height), RESAMPLE).convert("RGBA")
+    return Image.alpha_composite(img, Image.new("RGBA", img.size, (8, 10, 16, dim)))
+
+
+def _glass_panel(img: Image.Image, box, alpha: int = 228):
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(layer).rounded_rectangle(box, radius=36, fill=(252, 249, 242, alpha))
+    img.alpha_composite(layer)
+
+
+def _draw_photo_label(img: Image.Image, mode: str):
+    """자료 사진 표시 (출처 포함)"""
+    if not CURRENT_PHOTO:
+        return
+    draw = ImageDraw.Draw(img)
+    font = load_korean_font(24)
+    text = CURRENT_PHOTO["label"][:60]
+    tw = draw.textbbox((0, 0), text, font=font)[2]
+    w = img.size[0]
+    x, y = (w - tw - 76, 122) if mode == "long" else ((w - tw) // 2, 120)
+    draw.rounded_rectangle([(x - 16, y - 8), (x + tw + 16, y + 34)], radius=18, fill=(10, 12, 18, 200))
+    draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+
+
 def _lerp_color(c1, c2, t: float):
     return (
         int(c1[0] + (c2[0] - c1[0]) * t),
@@ -1306,6 +1478,8 @@ def get_cream_canvas(width: int, height: int) -> Image.Image:
 
 
 def themed_canvas(width: int, height: int, category: str) -> Image.Image:
+    if CURRENT_PHOTO:
+        return photo_background(CURRENT_PHOTO["path"], width, height)
     theme = THEMES.get(category)
     base = get_cream_canvas(width, height)
     if not theme:
@@ -1525,6 +1699,8 @@ def _draw_top_chrome(img: Image.Image, scene_idx: int, category: str, mode: str)
         wm_f = load_korean_font(30)
         wbb = draw.textbbox((0, 0), CHANNEL_NAME, font=wm_f)
         wx = w - (wbb[2] - wbb[0]) - 60
+        if CURRENT_PHOTO:
+            draw.rounded_rectangle([(wx - 18, 44), (w - 42, 104)], radius=30, fill=(252, 249, 242, 225))
         draw.text((wx, 56), CHANNEL_NAME, font=wm_f, fill=(INK_MUTED[0], INK_MUTED[1], INK_MUTED[2], 240))
     else:
         pill_f = load_korean_font(38)
@@ -1537,6 +1713,7 @@ def _draw_top_chrome(img: Image.Image, scene_idx: int, category: str, mode: str)
 
 
 def _draw_pill_subtitle(img: Image.Image, text: str, mode: str):
+    _draw_photo_label(img, mode)
     clean = " ".join(str(text or "").split())
     if not clean:
         return
@@ -1758,10 +1935,15 @@ def _render_card_long(
 
     canvas = themed_canvas(w, h, category)
     if ctype == "opening":
+        if CURRENT_PHOTO:
+            _glass_panel(canvas, (796, 250, 1860, 850))
         canvas.alpha_composite(img)
     else:
         right = THEMES.get(category, {}).get("side") == "right"
         content = img.crop((100, 110, 1820, 880)).resize((1540, 689), RESAMPLE)
+        if CURRENT_PHOTO:
+            px = 40 if right else 340
+            _glass_panel(canvas, (px, 170, px + 1540, 862))
         canvas.alpha_composite(content, (40 if right else 340, 170))
         if char_img_info is not None:
             ci, pos = char_img_info
@@ -1782,6 +1964,9 @@ def _render_card_shorts(
     ctype = spec["type"]
 
     if ctype == "opening":
+        if CURRENT_PHOTO:
+            _glass_panel(img, (40, 260, w - 40, 575))
+            draw = ImageDraw.Draw(img)
         title_f = load_korean_font(82)
         _draw_wrapped_centered(draw, (64, 270, w - 64, 560), spec["title"], title_f, (INK_DARK[0], INK_DARK[1], INK_DARK[2], 255), line_gap=22, max_lines=3, stroke_width=0)
         draw.ellipse((260, 590, w - 260, 1150), fill=(244, 233, 212, 255))
@@ -1861,6 +2046,25 @@ def _render_card_shorts(
     return img
 
 
+def _render_photo_cut(mode: str, scene_idx: int, category: str, spec: dict, char) -> Image.Image:
+    """사진을 꽉 채워 보여주는 컷: 아래쪽에 카드 핵심 문구만 표시"""
+    w, h = (1920, 1080) if mode == "long" else (1080, 1920)
+    img = photo_background(CURRENT_PHOTO["path"], w, h, dim=25)
+    headline = spec.get("title") or spec.get("top_text") or spec.get("eyebrow") or category
+    box = (80, 700, 1400, 900) if mode == "long" else (60, 960, w - 60, 1250)
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle(box, radius=28, fill=(10, 12, 18, 205))
+    ld.rectangle((box[0], box[1] + 36, box[0] + 14, box[3] - 36), fill=ACCENT_ORANGE + (255,))
+    img.alpha_composite(layer)
+    draw = ImageDraw.Draw(img)
+    _draw_wrapped_centered(draw, (box[0] + 40, box[1] + 10, box[2] - 40, box[3] - 10), headline, load_korean_font(68), (255, 255, 255, 255), line_gap=20, max_lines=2)
+    if mode == "long" and char:
+        img.alpha_composite(*char)
+    _draw_top_chrome(img, scene_idx, category, mode=mode)
+    return img
+
+
 def expand_slide_deck(title: str, cards: list[dict]) -> list[dict]:
     deck = [{"type": "opening", "title": title}]
     for c in cards:
@@ -1917,6 +2121,8 @@ def render_infographic_frames(
             mini_map[is_open] = (mini, ((850 if right else 230) - mw // 2, 1295 - mh - lift))
 
     def build(slide, is_open):
+        if isinstance(slide, tuple):
+            return _render_photo_cut(mode, scene_idx, category, deck[slide[1]], mini_map[is_open])
         if slide == "my":
             return _draw_my_card(mode, scene_idx, category, my_line, char_map[is_open][0])
         spec = deck[slide]
@@ -1925,9 +2131,19 @@ def render_infographic_frames(
             return _render_card_long(spec, scene_idx, category, char)
         if slide == 0:
             return _render_card_shorts(spec, category, char)
-        card = _render_card_shorts(spec, category, None)
+        global CURRENT_PHOTO
+        photo, CURRENT_PHOTO = CURRENT_PHOTO, None
+        try:
+            card = _render_card_shorts(spec, category, None)
+        finally:
+            CURRENT_PHOTO = photo
         frame = themed_canvas(1080, 1920, category)
-        frame.alpha_composite(card.crop((0, 250, 1080, 1160)).resize((918, 774), RESAMPLE), (81, 260))
+        panel = card.crop((0, 250, 1080, 1160)).resize((918, 774), RESAMPLE)
+        if CURRENT_PHOTO:
+            mask = Image.new("L", panel.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 917, 773), radius=36, fill=240)
+            panel.putalpha(mask)
+        frame.alpha_composite(panel, (81, 260))
         _draw_top_chrome(frame, 1, category, mode="shorts")
         frame.alpha_composite(*char)
         return frame
@@ -1948,6 +2164,17 @@ def render_infographic_frames(
         else:
             slide = 1 + min(n_cards - 1, int((sub_idx - opening_cut) * n_cards / remain_subs))
         slide_of_sub.append(slide)
+    # 새 카드가 시작될 때 첫 자막은 사진 전체 화면 (그 카드 자막이 2개 이상일 때만)
+    if CURRENT_PHOTO:
+        plan = list(slide_of_sub)
+        for i, slide in enumerate(plan):
+            if (isinstance(slide, int) and slide > 0 and (i == 0 or plan[i - 1] != slide)
+                    and i + 1 < len(plan) and plan[i + 1] != "my"
+                    and deck[slide].get("reveal", 1) == 1
+                    and (plan[i + 1] == slide or deck[plan[i + 1]].get("title") == deck[slide].get("title"))):
+                slide_of_sub[i] = ("photo", slide)
+    for sub_idx, sub_text in enumerate(sub_chunks):
+        slide = slide_of_sub[sub_idx]
         for is_open in (False, True):
             if (slide, is_open) not in cache:
                 cache[(slide, is_open)] = build(slide, is_open)
@@ -2039,10 +2266,11 @@ def make_thumbnail(
     out_path: str,
     theme_key: str = "crisis",
     match_hint: str = "",
+    photo: str | None = None,
 ) -> str:
     w, h = 1280, 720
     t = THUMB_THEMES.get(theme_key, THUMB_THEMES["crisis"])
-    img = _create_themed_thumb_bg(w, h, theme_key)
+    img = photo_background(photo, w, h, dim=95) if photo else _create_themed_thumb_bg(w, h, theme_key)
 
     # 우측 상단에 주제 맞춤형 로컬 아이콘 엠블럼 배치
     icon_path = pick_local_illustration(f"{match_hint} {line1_text} {line2_text}", "경제")
@@ -2089,7 +2317,7 @@ def make_thumbnail(
 
     # 큰 글자 위 남는 공간에 맞춰 아이콘 크기를 정함 (겹침 방지)
     radius = max(70, min(132, (y1 - 70) // 2))
-    _paste_icon_emblem(img, icon_path, cx=1055, cy=radius + 34, radius=radius, ring_rgb=t["badge"])
+    _paste_icon_emblem(img, None if photo else icon_path, cx=1055, cy=radius + 34, radius=radius, ring_rgb=t["badge"])
     draw = ImageDraw.Draw(img)
 
     x1_draw = (w - w1) // 2 - bb1[0]
@@ -2108,13 +2336,13 @@ def make_thumbnail(
     return out_path
 
 
-def make_shorts_thumbnail(hook: str, category: str, theme_key: str, match_hint: str, out_path: str) -> str:
+def make_shorts_thumbnail(hook: str, category: str, theme_key: str, match_hint: str, out_path: str, photo: str | None = None) -> str:
     w, h = 1080, 1920
     t = THUMB_THEMES.get(theme_key, THUMB_THEMES["money"])
-    img = _create_themed_thumb_bg(w, h, theme_key)
+    img = photo_background(photo, w, h, dim=70) if photo else _create_themed_thumb_bg(w, h, theme_key)
 
     icon_path = pick_local_illustration(f"{match_hint} {hook}", category)
-    _paste_icon_emblem(img, icon_path, cx=w // 2, cy=520, radius=210, ring_rgb=t["badge"])
+    _paste_icon_emblem(img, None if photo else icon_path, cx=w // 2, cy=520, radius=210, ring_rgb=t["badge"])
 
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([(60, 820), (w - 60, 1340)], radius=44, fill=(10, 12, 18, 235), outline=t["badge"] + (255,), width=8)
@@ -2444,7 +2672,9 @@ def main():
         f.write("\n=== 자동 검사 결과 ===\n" + ("\n".join(issues) if issues else "통과") + "\n")
     total_scenes = len(pkg["long_scenes"])
 
+    global CURRENT_PHOTO
     long_mp4_parts = []
+    credits, thumb_photo = [], None
     for idx, sc in enumerate(pkg["long_scenes"], start=1):
         print(f"[롱폼 장면 {idx}/{total_scenes}] {sc['category']} ({sc['emotion']}) - 카드 {len(sc['cards'])}장")
         prefix = os.path.join(OUTPUT_DIR, f"long_{DATE_TAG}_{idx}")
@@ -2461,6 +2691,11 @@ def main():
         sub_chunks = news_subs + (split_subtitles(sc["my_line"], max_chars=28) if sc["my_line"] else [])
         segments, audio_dur = compute_mouth_and_sub_segments(fast_wav, sub_chunks, chunk_ms=80)
 
+        CURRENT_PHOTO = find_photo(sc["photo_subject"], sc["photo_query"], f"{prefix}_photo.jpg")
+        if CURRENT_PHOTO:
+            credits.append(CURRENT_PHOTO["credit"])
+            if idx == 1:
+                thumb_photo = CURRENT_PHOTO["path"]
         closed_png, open_png = resolve_character_pair(sc["emotion"])
         frame_paths, _ = render_infographic_frames(
             mode="long",
@@ -2496,6 +2731,8 @@ def main():
     sh_segments, sh_dur = compute_mouth_and_sub_segments(sh_fast_wav, sh_subs, chunk_ms=80)
 
     sh_prefix = os.path.join(OUTPUT_DIR, f"shorts_{DATE_TAG}")
+    CURRENT_PHOTO = find_photo(sh["photo_subject"], sh["photo_query"], f"{sh_prefix}_photo.jpg", portrait=True)
+    sh_photo, sh_credit = (CURRENT_PHOTO["path"], CURRENT_PHOTO["credit"]) if CURRENT_PHOTO else (None, "")
     sh_closed_png, sh_open_png = resolve_character_pair(sh["emotion"])
     sh_frames, _ = render_infographic_frames(
         mode="shorts",
@@ -2529,19 +2766,28 @@ def main():
         os.path.join(OUTPUT_DIR, f"thumbnail_{DATE_TAG}.jpg"),
         theme_key=pkg["thumbnail_theme"],
         match_hint=pkg["title"],
+        photo=thumb_photo,
     )
+    CURRENT_PHOTO = None
     sh_thumb = make_shorts_thumbnail(
         sh["hook_text"],
         sh["category"],
         sh_theme,
         sh["title"],
         os.path.join(OUTPUT_DIR, f"shorts_thumb_{DATE_TAG}.jpg"),
+        photo=sh_photo,
     )
 
     youtube = build_youtube_client()
     notice = "\n\n※ 정보 제공 목적이며 투자 권유가 아닙니다. 투자 판단과 책임은 본인에게 있습니다."
     pkg["description"] += notice
     sh["description"] += notice
+    # 사진 출처 표기 (CC BY·Pixabay)
+    long_credits = list(dict.fromkeys(c for c in credits if c))
+    if long_credits:
+        pkg["description"] += "\n\n[사진 출처]\n" + "\n".join(long_credits)
+    if sh_credit:
+        sh["description"] += "\n\n[사진 출처]\n" + sh_credit
     long_title = sanitize_youtube_title(pkg["title"])
     shorts_title = sanitize_youtube_title(sh["title"], suffix="#Shorts")
 
