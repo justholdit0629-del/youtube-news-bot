@@ -28,7 +28,7 @@ def _url(host_parts: tuple[str, ...], path: str = "") -> str:
 
 
 # ============================================================
-# 2. 환경 변수 및 기본 설정
+# 2. 환경 변수 및 기본 설정 + 검증된 썸네일 레고 블록 저장소
 # ============================================================
 KST = timezone(timedelta(hours=9))
 TODAY_STR = datetime.now(KST).strftime("%Y년 %m월 %d일")
@@ -52,6 +52,39 @@ BGM_VOLUME = 0.09
 
 VALID_EMOTIONS = ("neutral", "happy", "angry", "sad", "surprised")
 CATEGORIES = ["경제", "IT", "국제", "정치", "사회", "연예"]
+
+# 검증된 썸네일 후킹 문구 저장소 (레고 블록 20개)
+# 평소 피드에서 5~10배 터진 문구를 발견하면 여기에 한 줄씩 추가해 나만의 저장소로 키우세요.
+WINNING_HOOKS = {
+    "질서붕괴·반전": [
+        "판도가 뒤집혔다",
+        "기존 공식 깨졌다",
+        "순위가 바뀐 이유",
+        "아무도 몰랐던 반전",
+        "결국 뒤통수 맞았다",
+    ],
+    "위기·경고": [
+        "지금이 가장 위험",
+        "몰락이 시작됐다",
+        "버티다 결국 무너져",
+        "다들 놓친 직격탄",
+        "진짜 위기는 이제",
+    ],
+    "기회·출구": [
+        "지금이 분기점이다",
+        "돈이 몰리는 곳",
+        "조용히 웃는 곳",
+        "새 판이 열렸다",
+        "살아남는 유일한 길",
+    ],
+    "현장·대사": [
+        "\"이젠 못 버팁니다\"",
+        "\"다들 착각합니다\"",
+        "\"진짜는 따로 있다\"",
+        "\"이제 시작입니다\"",
+        "\"알고 보니 딴판\"",
+    ],
+}
 
 # 크림 인포그래픽 컬러 팔레트 (본문 카드용)
 CREAM_CENTER = (252, 249, 242)      # #FCF9F2
@@ -691,7 +724,7 @@ def enrich_steps_with_illustrations(cards: list[dict], category: str, prefix: st
 
 
 # ============================================================
-# 6. 대본 + 카드 덱 + 썸네일 3종 카피 + 커뮤니티 투표 동시 생성
+# 6. 대본 + 카드 덱 + 썸네일 레고 3종 + 커뮤니티 투표 동시 생성
 # ============================================================
 def _fallback_cards(category: str, subtitle: str, narration: str, min_cards: int = 3) -> list[dict]:
     sents = split_subtitles(narration, max_chars=24)
@@ -785,6 +818,13 @@ def _normalize_cards(raw_cards, category: str, subtitle: str, narration: str, mi
     return valid if len(valid) >= min_cards else _fallback_cards(category, subtitle, narration, min_cards=min_cards)
 
 
+def _format_winning_hooks_for_prompt() -> str:
+    lines = []
+    for switch_name, hooks in WINNING_HOOKS.items():
+        lines.append(f"  - [{switch_name}]: " + " / ".join(hooks))
+    return "\n".join(lines)
+
+
 def generate_story_package(news_data: dict, market_data: str = "", feedback: str = "") -> dict:
     news_text_parts = []
     for cat in CATEGORIES:
@@ -796,6 +836,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
         news_text_parts.append(f"[{cat}]\n{lines}")
     news_summary = "\n\n".join(news_text_parts)
     market = market_data or "(조회 실패: 시세 흐름을 단정하지 마세요)"
+    hooks_text = _format_winning_hooks_for_prompt()
 
     # 날짜·시간대별로 3가지 터지는 제목 패턴 & 메인 포커스 자동 로테이션
     now_kst = datetime.now(KST)
@@ -841,13 +882,16 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     picked_pattern, picked_guide, picked_focus, default_thumb_theme = VIRAL_ROTATION[rot_idx]
 
     prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 초등학생 고학년도 웃으면서 이해하게 풀어주는 유튜브 인포그래픽 뉴스쇼 '{CHANNEL_NAME}' 작가입니다.
-아래 6대 분야 뉴스를 바탕으로 **약 8분 30초~9분 30초 분량의 롱폼 대본(6개 장면)**, 인포그래픽 카드, **15~20초 초압축 쇼츠 대본**, **썸네일 카피 3종**, **커뮤니티 투표 문구**를 JSON으로 작성하세요.
+아래 6대 분야 뉴스를 바탕으로 **약 8분 30초~9분 30초 분량의 롱폼 대본(6개 장면)**, 인포그래픽 카드, **15~20초 초압축 쇼츠 대본**, **레고 조립 썸네일 3종**, **커뮤니티 투표 문구**를 JSON으로 작성하세요.
 
 [오늘 수집된 뉴스]
 {news_summary}
 
 [시세 데이터]
 {market}
+
+[검증된 썸네일 후킹 문구 저장소 (WINNING_HOOKS 레고 블록)]
+{hooks_text}
 
 [패디 갤러웨이 도입부 4원칙 & 미스터비스트 구간 설계 — 최우선]
 1. **0초~30초 (1번 경제 장면 도입부) 절대 규칙:**
@@ -862,17 +906,20 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
    - 마지막 6번 `연예` 장면 끝에 `"여기까지야"`, `"내일 같이 볼 것"`, `"다음에 또 보자"`, `"구독과 좋아요"`, `"마무리할게"` 같은 **끝나는 신호를 절대 넣지 마세요.**
    - 마지막 정보와 `my_line`을 말한 직후 바로 뚝 끊기게 작성하세요.
 
-[제목·썸네일 3종 설계 규칙 — 클릭률 핵심]
+[제목 & 레고 조립 썸네일 3종 규칙 — 클릭률 핵심]
 - **오늘 지정된 제목 패턴:** {picked_pattern}
   - 작성 가이드: {picked_guide}
 - **오늘 1순위 메인 소재:** {picked_focus}
 - **절대 금지 상투어:** "내 지갑 비상사태", "비상사태", "내 지갑 운명", "총정리", "긴급 점검", "충격", "코스피는 올랐는데", "주가는 올랐는데", "내 통장만", "내 계좌 왜 이래", "금리는 그대로인데 내 대출 이자가 오른 이유"는 **제목·썸네일 어디에도 절대 사용 금지**입니다.
-- **제목과 썸네일 문구 중복 금지:**
-  - 제목에 쓴 핵심 단어를 썸네일에 그대로 반복하지 마세요.
-  - **제목(`title`, 28자 이내):** 앞 15자 안에 구체적 고유명사(기업·국가·기관·현장) + 궁금증을 남기는 사건/이유.
-  - **썸네일 1·2줄(각 5~9자 초단문, 좌→우 1초 이해):** 제목 없이 썸네일만 봐도 사건이 읽히도록 제목과 다른 단어로 **결정적 결과·현장 대사·반전 한 방**을 쓰세요.
-  - **썸네일 상단 뱃지(`thumbnail_top`, 2~6자):** 핵심 사건명/주어 딱 1개 (예: `미국·쿠바`, `HBM 전쟁`, `배당 14조`).
-  - **A/B/C 테스트용 썸네일 추가 카피 2세트(`thumbnail_alts`):** 메인 썸네일(A)과 다른 각도(예: B는 현장 따옴표 대사형, C는 숫자·결과 반전형)로 2세트를 더 만드세요.
+- **제목(`title`, 28자 이내):** 앞 15자 안에 구체적 고유명사(기업·국가·기관·현장) + 궁금증을 남기는 사건/이유.
+- **썸네일 3종(A/B/C) '액기스 추출 + 레고 조립' 공식 (매우 중요):**
+  - 겉껍데기 요약 대신, 오늘 뉴스가 건드리는 **시청자 심리 스위치(질서붕괴·위기·새 기회·현장 충격)**를 먼저 파악하세요.
+  - 제목에 쓴 핵심 단어를 썸네일에 반복하지 마세요!
+  - 각 썸네일은 반드시 아래 3단 레고 조립으로 만드세요:
+    - `top` (2~6자): 핵심 사건명/고유명사 딱 1개 (예: `미국·쿠바`, `HBM 전쟁`, `배당 14조`)
+    - `line1` (5~9자): **오늘 사건의 핵심 액기스** (제목과 다른 단어로, 사건이 기존 상식을 어떻게 건드렸는지 한 줄)
+    - `line2` (5~10자): 위 `[WINNING_HOOKS 레고 블록]` 중 오늘 기사의 실제 사실·분위기와 딱 맞는 문구 1개를 **그대로 쓰거나 기사에 맞게 자연스럽게 변형해 조립**하세요. (기사에 없는 '몰락·폭망' 과장 금지)
+  - **A안(메인), B안, C안(`thumbnail_alts` 2개)은 반드시 서로 다른 심리 스위치 카테고리**에서 레고 블록을 골라 3장이 완전히 다른 클릭 포인트로 테스트되게 하세요.
 
 [실전 해결책·행동 가이드 규칙 — 필수]
 - **"지켜봐야 해", "걱정돼", "잘 풀렸으면 좋겠어", "꼼꼼히 따져봐야 해" 같은 막연한 감상·원론으로 끝내지 마세요.**
@@ -930,11 +977,12 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   "tags": ["뉴스", "오늘의뉴스", "핵심만팩트체크", "경제뉴스", "미국증시"],
   "thumbnail_theme": "{default_thumb_theme}",
   "thumbnail_top": "핵심대상",
-  "thumbnail_line1": "제목과 안 겹치는 첫줄(5~9자)",
-  "thumbnail_line2": "구체적 결정타 둘째줄(5~9자)",
+  "thumbnail_line1": "A안 사건 액기스(5~9자, 제목과 안 겹치게)",
+  "thumbnail_line2": "A안 레고 블록 조립(5~10자)",
+  "thumbnail_switch": "질서붕괴·반전",
   "thumbnail_alts": [
-    {{"top": "핵심대상", "line1": "B안 첫줄(5~9자)", "line2": "B안 둘째줄(5~9자)"}},
-    {{"top": "핵심대상", "line1": "C안 첫줄(5~9자)", "line2": "C안 둘째줄(5~9자)"}}
+    {{"switch": "기회·출구", "top": "핵심대상", "line1": "B안 사건 액기스(5~9자)", "line2": "B안 레고 블록 조립(5~10자)"}},
+    {{"switch": "현장·대사", "top": "핵심대상", "line1": "C안 사건 액기스(5~9자)", "line2": "C안 레고 블록 조립(5~10자)"}}
   ],
   "community_poll": {{
     "question": "오늘 메인 이슈에 대한 시청자 투표 질문 (45자 이내)",
@@ -1039,29 +1087,40 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
     t_top = str(pkg.get("thumbnail_top") or "핵심 변수").strip()[:8]
     t_line1 = str(pkg.get("thumbnail_line1") or "").strip()
     t_line2 = str(pkg.get("thumbnail_line2") or "").strip()
+    t_switch = str(pkg.get("thumbnail_switch") or "질서붕괴·반전").strip()[:12]
     if not t_line1 or not t_line2:
         fallback_sub = normalized_scenes[0]["subtitle"].split()
         mid = max(1, len(fallback_sub) // 2)
         t_line1 = t_line1 or " ".join(fallback_sub[:mid]) or "판도 뒤집힌 변수"
-        t_line2 = t_line2 or " ".join(fallback_sub[mid:]) or "진짜 이유 확인"
+        t_line2 = t_line2 or WINNING_HOOKS["질서붕괴·반전"][0]
 
-    # A/B/C 테스트용 썸네일 후보 2개 정규화
+    # A/B/C 테스트용 썸네일 후보 2개 정규화 (서로 다른 심리 스위치)
     raw_alts = pkg.get("thumbnail_alts") or []
+    default_alt_switches = ["기회·출구", "현장·대사"]
     thumb_alts = []
     if isinstance(raw_alts, list):
-        for alt in raw_alts[:2]:
+        for i_alt, alt in enumerate(raw_alts[:2]):
             if isinstance(alt, dict):
+                sw = str(alt.get("switch") or default_alt_switches[i_alt]).strip()[:12]
                 a_top = str(alt.get("top") or t_top).strip()[:8]
                 a_l1 = str(alt.get("line1") or t_line1).strip()[:13]
-                a_l2 = str(alt.get("line2") or t_line2).strip()[:13]
+                a_l2 = str(alt.get("line2") or WINNING_HOOKS[default_alt_switches[i_alt]][0]).strip()[:13]
                 if a_l1 and a_l2:
-                    thumb_alts.append({"top": a_top, "line1": a_l1, "line2": a_l2})
+                    thumb_alts.append({"switch": sw, "top": a_top, "line1": a_l1, "line2": a_l2})
     while len(thumb_alts) < 2:
-        thumb_alts.append({"top": t_top, "line1": t_line1[:13], "line2": t_line2[:13]})
+        sw = default_alt_switches[len(thumb_alts)]
+        thumb_alts.append(
+            {
+                "switch": sw,
+                "top": t_top,
+                "line1": t_line1[:13],
+                "line2": WINNING_HOOKS[sw][0][:13],
+            }
+        )
 
     # 커뮤니티 투표 정규화
     raw_poll = pkg.get("community_poll") or {}
-    poll_q = str(raw_poll.get("question") or f"오늘 가장 체감되는 뉴스 이슈는 무엇인가요?").strip()[:60]
+    poll_q = str(raw_poll.get("question") or "오늘 가장 체감되는 뉴스 이슈는 무엇인가요?").strip()[:60]
     poll_opts = [str(o).strip()[:28] for o in (raw_poll.get("options") or []) if str(o).strip()][:4]
     if len(poll_opts) < 2:
         poll_opts = ["환율·물가 부담", "금리·대출 이자", "증시·반도체 흐름", "부동산·정책 변화"]
@@ -1071,6 +1130,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
         "description": str(pkg.get("description") or f"{TODAY_STR} 주요 6대 분야 뉴스 정리").strip(),
         "tags": pkg.get("tags") or ["오늘의뉴스", "경제뉴스", "미국증시", CHANNEL_NAME],
         "thumbnail_theme": thumb_theme,
+        "thumbnail_switch": t_switch,
         "thumbnail_top": t_top,
         "thumbnail_line1": t_line1[:13],
         "thumbnail_line2": t_line2[:13],
@@ -1217,7 +1277,7 @@ def check_rules(pkg: dict, market_data: str) -> list[str]:
     if len(overlap) >= 2:
         issues.append(
             f"[제목/썸네일] 제목과 썸네일 문구가 겹칩니다({', '.join(sorted(overlap))}). "
-            "제목의 단어를 반복하지 말고 사건의 결과·반전 문구로 완전히 다르게 바꾸세요."
+            "제목의 단어를 반복하지 말고 사건 액기스 + 레고 블록으로 완전히 다르게 바꾸세요."
         )
 
     for where, text in _script_texts(pkg):
@@ -1232,7 +1292,8 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
     prompt = f"""당신은 깐깐한 팩트체커입니다. 아래 [근거]만 사용해 [대본]을 검사하세요. 당신의 기억은 근거가 아닙니다.
 영문 헤드라인을 한국어로 자연스럽게 번역·요약한 것은 정상입니다.
 문제로 볼 것: 근거에 없는 사건·발언·원인 설명, 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
-기사에 없는 '큰손 매도·급변·손절' 과장, '내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 생활 대처 기준, 질문은 문제가 아닙니다.
+기사에 없는 '큰손 매도·급변·손절' 허위 사실, '내 한마디'에 프로필에 없는 개인 경험.
+비유, 감상, 일반 용어 설명, 생활 대처 기준, 질문, 그리고 기사 방향에 맞는 썸네일 강조 카피("판도가 뒤집혔다", "지금이 분기점이다" 등)는 문제가 아닙니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -2032,7 +2093,7 @@ def render_infographic_frames(
 
 
 # ============================================================
-# 9. 고대비 4레이아웃 x 4컬러 썸네일 엔진 (A/B/C 3종 후보 생성)
+# 9. 고대비 4레이아웃 x 4컬러 썸네일 엔진 (레고 조립 A/B/C 3종 생성)
 # ============================================================
 def _create_themed_thumb_bg(width: int, height: int, theme_key: str) -> Image.Image:
     t = THUMB_THEMES.get(theme_key, THUMB_THEMES["crisis"])
@@ -2210,20 +2271,20 @@ def make_thumbnail(
 
 
 def make_thumbnail_candidates(pkg: dict, out_dir: str, date_tag: str) -> list[dict]:
-    """서로 다른 레이아웃·컬러·카피의 A/B/C 썸네일 3종 자동 생성"""
+    """서로 다른 심리 스위치·레이아웃·컬러의 레고 조립 A/B/C 썸네일 3종 자동 생성"""
     theme_keys = list(THUMB_THEMES.keys())
     base_theme_idx = theme_keys.index(pkg["thumbnail_theme"]) if pkg["thumbnail_theme"] in theme_keys else 0
     base_layout_idx = (datetime.now(KST).timetuple().tm_yday + datetime.now(KST).hour // 6) % len(THUMB_LAYOUTS)
 
     alts = pkg.get("thumbnail_alts") or []
     specs = [
-        ("A", pkg["thumbnail_top"], pkg["thumbnail_line1"], pkg["thumbnail_line2"]),
-        ("B", alts[0]["top"], alts[0]["line1"], alts[0]["line2"]),
-        ("C", alts[1]["top"], alts[1]["line1"], alts[1]["line2"]),
+        ("A", pkg.get("thumbnail_switch", "메인"), pkg["thumbnail_top"], pkg["thumbnail_line1"], pkg["thumbnail_line2"]),
+        ("B", alts[0].get("switch", "대안B"), alts[0]["top"], alts[0]["line1"], alts[0]["line2"]),
+        ("C", alts[1].get("switch", "대안C"), alts[1]["top"], alts[1]["line1"], alts[1]["line2"]),
     ]
 
     results = []
-    for i, (label, top_t, l1, l2) in enumerate(specs):
+    for i, (label, sw_name, top_t, l1, l2) in enumerate(specs):
         th_key = theme_keys[(base_theme_idx + i) % len(theme_keys)]
         ly_key = THUMB_LAYOUTS[(base_layout_idx + i) % len(THUMB_LAYOUTS)]
         out_path = os.path.join(out_dir, f"thumbnail_{date_tag}_{label}.jpg")
@@ -2236,10 +2297,11 @@ def make_thumbnail_candidates(pkg: dict, out_dir: str, date_tag: str) -> list[di
         results.append(
             {
                 "label": label,
+                "switch": sw_name,
                 "path": path,
                 "theme": th_key,
                 "layout": used_layout,
-                "caption": f"[{label}안 · {th_key}/{used_layout}] {top_t} | {l1} / {l2}",
+                "caption": f"[{label}안 · {sw_name} · {th_key}/{used_layout}] {top_t} | {l1} / {l2}",
             }
         )
     return results
@@ -2556,9 +2618,9 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
     lines = [
         f"=== {TODAY_STR} {CHANNEL_NAME} 인포그래픽 대본 (배속 {AUDIO_SPEED}x) ===",
         f"롱폼 제목: {pkg['title']}",
-        f"썸네일 A안 ({pkg['thumbnail_theme']}): [{pkg['thumbnail_top']}] {pkg['thumbnail_line1']} / {pkg['thumbnail_line2']}",
-        f"썸네일 B안: [{pkg['thumbnail_alts'][0]['top']}] {pkg['thumbnail_alts'][0]['line1']} / {pkg['thumbnail_alts'][0]['line2']}",
-        f"썸네일 C안: [{pkg['thumbnail_alts'][1]['top']}] {pkg['thumbnail_alts'][1]['line1']} / {pkg['thumbnail_alts'][1]['line2']}",
+        f"썸네일 A안 ({pkg.get('thumbnail_switch', '메인')} / {pkg['thumbnail_theme']}): [{pkg['thumbnail_top']}] {pkg['thumbnail_line1']} / {pkg['thumbnail_line2']}",
+        f"썸네일 B안 ({pkg['thumbnail_alts'][0].get('switch', '대안B')}): [{pkg['thumbnail_alts'][0]['top']}] {pkg['thumbnail_alts'][0]['line1']} / {pkg['thumbnail_alts'][0]['line2']}",
+        f"썸네일 C안 ({pkg['thumbnail_alts'][1].get('switch', '대안C')}): [{pkg['thumbnail_alts'][1]['top']}] {pkg['thumbnail_alts'][1]['line1']} / {pkg['thumbnail_alts'][1]['line2']}",
         "",
         "=== 커뮤니티 투표 (복붙용) ===",
         f"질문: {poll['question']}",
@@ -2673,7 +2735,7 @@ def main():
     long_final_mp4 = normalize_loudness(long_final_mp4, os.path.join(OUTPUT_DIR, f"long_loud_{DATE_TAG}.mp4"))
     sh_final_mp4 = normalize_loudness(sh_final_mp4, os.path.join(OUTPUT_DIR, f"shorts_loud_{DATE_TAG}.mp4"))
 
-    # A/B/C 썸네일 3종 생성 (A안을 기본 등록, B·C안은 텔레그램으로 전송해 4일 법칙 교체/테스트)
+    # A/B/C 레고 조립 썸네일 3종 생성 (A안을 기본 등록, B·C안은 텔레그램 전송)
     thumb_candidates = make_thumbnail_candidates(pkg, OUTPUT_DIR, DATE_TAG)
     thumb_a = thumb_candidates[0]
 
@@ -2729,7 +2791,7 @@ def main():
         msg_parts.extend(
             [
                 f"<b>롱폼 ({long_mm}분 {long_ss:02d}초):</b> {html.escape(long_title)}",
-                f"적용 썸네일 (A안 {html.escape(thumb_a['theme'])}/{html.escape(thumb_a['layout'])}): {html.escape(long_thumb_status)}",
+                f"적용 썸네일 (A안 {html.escape(thumb_a['switch'])} · {html.escape(thumb_a['theme'])}/{html.escape(thumb_a['layout'])}): {html.escape(long_thumb_status)}",
                 f"검수: {_url(('studio', 'youtube', 'com'), f'/video/{long_id}/edit')}",
                 f"미리보기: {_url(('youtu', 'be'), f'/{long_id}')}",
                 "",
@@ -2782,7 +2844,7 @@ def main():
 
     send_telegram_message("\n".join(msg_parts))
 
-    # 썸네일 A/B/C 3종 이미지 모두 텔레그램으로 발송 (A/B 테스트 및 4일 법칙 교체용)
+    # 레고 조립 썸네일 A/B/C 3종 이미지 모두 텔레그램 발송
     for idx_c, cand in enumerate(thumb_candidates):
         tag = "현재 유튜브 적용됨" if idx_c == 0 else "교체·A/B 테스트용"
         send_telegram_photo(cand["path"], caption=f"{cand['caption']} ({tag})")
