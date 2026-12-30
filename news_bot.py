@@ -57,9 +57,9 @@ CREAM_CENTER = (252, 249, 242)      # #FCF9F2
 CREAM_EDGE = (239, 231, 216)        # #EFE7D8
 INK_DARK = (18, 20, 26)             # 진한 먹색
 INK_MUTED = (78, 82, 94)            # 보조 텍스트
-ACCENT_ORANGE = (234, 88, 12)       # #EA580C
-ACCENT_ORANGE_DARK = (185, 60, 10)  # 대비표 우측 라벨용 진한 주황
-ACCENT_GREEN = (15, 118, 110)       # #0F766E
+ACCENT_ORANGE = (190, 108, 88)
+ACCENT_ORANGE_DARK = (150, 82, 66)
+ACCENT_GREEN = (72, 104, 108)
 CARD_WHITE = (255, 255, 255)
 CARD_BORDER = (214, 204, 186)
 
@@ -891,8 +891,16 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   2. 결론을 제목에 다 쓰지 말고, 이유·반전·정체 중 하나를 비워두어 클릭을 유도하세요. (롱폼 `title` 28자 이내, 쇼츠 `title` 25자 이내)
   3. **제목과 썸네일 문구는 서로 다른 보완 문구로 분리하세요.** 제목을 그대로 복사해 썸네일에 넣지 말고, 썸네일(`thumbnail_line1`, `thumbnail_line2`)은 시선을 꽂는 **가장 강렬한 한 방(기사에 있는 발언 또는 결과 2줄)**으로 뽑으세요.
   4. **롱폼과 쇼츠는 반드시 서로 완전히 다른 기사(이슈)**로 제작하세요.
-  5. **초반 5~10초 핵심 답변 (매우 중요):** 롱폼 1번 장면(`경제`)의 첫 1~2문장과 쇼츠의 첫 1~2문장 안에서, 각 제목이 비워둔 빈칸의 핵심 답을 바로 시원하게 말하며 시작하세요.
+  5. **첫 문장 = 제목의 약속:** 롱폼 1번 장면과 쇼츠의 첫 문장은 각 제목과 같은 대상·사건으로 시작하고, 20초 안에 답의 첫 조각을 주세요.
   6. `thumbnail_theme`은 오늘 메인 사건의 분위기에 맞춰 반드시 `"crisis"`, `"tech"`, `"money"`, `"global"` 중 1개를 고르세요. (기본 추천: `"{default_thumb_theme}"`)
+
+[시청 유지 구조 — 위의 '바로 답하기' 지시보다 우선]
+- 첫 문장: 제목에서 한 약속을 그대로 이어받아 시작 (인사·채널 소개 금지).
+- 처음 20초(약 180자) 안에: ① 이해에 필요한 배경 한 줄 ② 시청자에게 걸린 것 ③ 아직 안 밝힌 궁금증 하나. 답은 첫 조각만 주고 핵심 이유는 그 장면 뒷부분에서 "아까 말한"으로 회수하세요.
+- 장면마다 '반대로', '그런데'로 흐름이 꺾이는 대비를 한 번 넣으세요.
+- 빠른 짧은 문장 구간과 차분한 설명 구간을 번갈아 쓰세요.
+- 경제~사회 장면의 마지막 문장은 다음 장면이 궁금해지는 한 줄로 끝내고, 연예 장면 끝에서 첫 장면의 핵심을 한 문장으로 회수한 뒤 밝게 마무리하세요.
+- 같은 말 반복과 늘어지는 설명은 빼세요.
 
 [편성 및 10분 분량 원칙]
 - 순서: 경제·증시(국내+영문 글로벌 경제) → IT·반도체 → 국제 → 정치 → 사회 → 연예
@@ -901,7 +909,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   - 반드시 [시세 데이터]의 흐름만 받아서 **"코스피는 상승 마감했고, 코스닥은 하락 마감했어"**, **"미국 증시는 상승으로 마쳤어"**처럼 자연스러운 방향성으로만 말하세요.
   - 본문 전체에서도 소수점이 들어간 복잡한 숫자(예: 100.0, 2,599.53)는 쓰지 말고, 꼭 필요한 큰 금액만 "약 230조 원", "3퍼센트대"처럼 읽기 쉽게 풀어서 쓰세요.
 - **경제 장면(국내+글로벌 통합 해설):**
-  - 첫 1~2문장(5~10초): 롱폼 제목에서 던진 메인 사건의 핵심 답을 바로 말하며 시작하세요.
+  - 첫 문장: 롱폼 제목의 대상·사건을 그대로 이어받아 시작하세요.
   - `[영문 글로벌 경제]` 외신 헤드라인 중 핵심 이슈 1~2개를 자연스러운 한국어로 번역·해설해 내 대출·생활비와 연결 지어 설명하세요. (영어 원문을 그대로 읽지 말고 반드시 쉬운 한국어로 풀어서 말하세요.)
 - **장면별 목표 분량(공백 포함, 1.3배속 약 10분 달성용):**
   - 경제: **1,500~1,800자** (국내 + 영문 글로벌 경제 번역 해설 포함)
@@ -927,11 +935,12 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   - 무대 지시문, 괄호 지문, 마크다운 기호(*, #) 없이 낭독 대사만 작성하세요.
 [내 프로필]
 {MY_PROFILE}
-[내 한마디(my_line) 규칙]
-  - 장면마다, 그리고 쇼츠에도 "my_line"을 1~2문장(70자 이내), 1인칭 공손한 반말로 쓰세요.
-  - 프로필에 있는 사실만 '내 이야기'로 말하세요. 없는 경험, 금액, 사건, 가족 일화는 절대 지어내지 마세요.
-  - 연결할 게 없으면 "나는 이게 궁금해" 같은 질문으로 끝내세요. 매 장면 같은 소재를 반복하지 마세요.
-  - 정치는 어느 편도 들지 말고 생활 영향만 말하세요. 특정 종목·상품 투자 권유는 금지합니다.
+[이야기(my_line) 규칙 — 공감이 가장 중요]
+  - 장면마다, 그리고 쇼츠에도 "my_line"을 3~4문장(120~180자, 쇼츠는 90자 이내)의 짧은 장면 이야기로 쓰세요. 공손한 반말.
+  - 반드시 "예를 들어"로 시작해 가상의 상황임을 밝히세요. 실제로 겪은 일처럼 말하지 마세요.
+  - 순서: ① 흔히 있을 법한 순간(언제·어디서·누가 무엇을 하다가) ② 이 뉴스가 그 순간에 닿는 지점 ③ 그때 드는 솔직한 마음 ④ 오늘 해볼 만한 작은 행동이나 질문 하나.
+  - 눈에 그려지게 쓰세요(마트 계산대, 퇴근길 버스, 아이 학원비 문자, 밤에 켠 가계부 앱 등). 장면마다 다른 장소와 인물을 쓰세요.
+  - 아래 [내 프로필]은 상황 설정에 참고만 하세요. 숫자·금액·시각은 넣지 말고, 공포를 부추기거나 투자·상품을 권하지 마세요. 정치는 어느 편도 들지 마세요.
   - narration에는 my_line 내용을 넣지 마세요.
 2. 초등 고학년 눈높이 & 내 지갑 체감 해설:
   - 어려운 경제·정치·IT 전문 용어가 나오면 일상 비유로 바로 풀고, 대출 이자·장바구니 물가·월급 등 생활 체감 영향을 꼭 넣으세요.
@@ -966,8 +975,8 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
       "category": "경제",
       "subtitle": "오프닝 화면에 뜰 굵은 장면 제목 (22자 이내)",
       "emotion": "neutral",
-      "narration": "첫 5~10초 안에 제목 빈칸의 답을 바로 말하고 이어가는 쉬운 해설 (공손한 반말)",
-      "my_line": "내 한마디",
+      "narration": "첫 문장은 제목의 약속으로 시작하고 20초 안에 답의 첫 조각을 주는 쉬운 해설 (공손한 반말)",
+      "my_line": "예를 들어, ... 로 시작하는 3~4문장 장면 이야기",
       "photo_subject": "",
       "photo_query": "Korea apartment buildings",
       "cards": [
@@ -985,8 +994,8 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     "description": "쇼츠 설명글 (풀버전 안내 포함)",
     "hook_text": "쇼츠 썸네일/오프닝용 강렬한 2줄 문구 (16자 이내)",
     "emotion": "surprised",
-    "narration": "첫 5~10초 안에 쇼츠 제목 빈칸의 답을 바로 말하는 해설 (공손한 반말)",
-    "my_line": "내 한마디",
+    "narration": "첫 문장이 쇼츠 제목과 이어지고 바로 답을 주는 해설 (공손한 반말)",
+    "my_line": "예를 들어, ... 로 시작하는 3~4문장 장면 이야기",
     "photo_subject": "",
     "photo_query": "semiconductor factory",
     "cards": [
@@ -1029,7 +1038,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
             continue
         subtitle = str(sc.get("subtitle") or f"{cat} 주요 소식 핵심 정리").strip()
         cards = _normalize_cards(sc.get("cards"), cat, subtitle, narration)
-        my_line = re.sub(r"[*_#`]+", "", str(sc.get("my_line") or "")).strip()[:90]
+        my_line = re.sub(r"[*_#`]+", "", str(sc.get("my_line") or "")).strip()[:240]
 
         normalized_scenes.append(
             {
@@ -1090,7 +1099,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
             "photo_query": str(shorts.get("photo_query") or "").strip()[:60],
             "emotion": sh_emotion,
             "narration": sh_narration,
-            "my_line": re.sub(r"[*_#`]+", "", str(shorts.get("my_line") or "")).strip()[:90],
+            "my_line": re.sub(r"[*_#`]+", "", str(shorts.get("my_line") or "")).strip()[:240],
             "cards": sh_cards,
         },
     }
@@ -1170,7 +1179,7 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
     prompt = f"""당신은 깐깐한 팩트체커입니다. 아래 [근거]만 사용해 [대본]을 검사하세요. 당신의 기억은 근거가 아닙니다.
 영문 헤드라인을 한국어로 자연스럽게 번역·요약한 것은 정상입니다.
 문제로 볼 것: 근거에 없는 사건·발언·원인 설명, 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
-헤드라인에 없는 큰따옴표 발언, 기사에 없는 '큰손 매도·급변·손절' 과장, '내 한마디'에 프로필에 없는 개인 경험. 비유, 감상, 일반 용어 설명, 질문은 문제가 아닙니다.
+헤드라인에 없는 큰따옴표 발언, 기사에 없는 '큰손 매도·급변·손절' 과장, my_line이 '예를 들어'로 시작하지 않거나 가상 이야기를 실제 겪은 일처럼 말한 것. 비유, 감상, 일반 용어 설명, 질문, '예를 들어'로 시작하는 가상 생활 장면은 문제가 아닙니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -1189,6 +1198,31 @@ JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
         return [f"AI 검사를 실행하지 못함: {str(e)[:100]}"]
 
 
+def expand_short_scenes(pkg: dict, sources: str) -> None:
+    """분량이 모자란 장면만 근거 안에서 다시 늘려 씀 (장면당 1회)"""
+    for sc in pkg["long_scenes"]:
+        lo, hi = LENGTH_RANGE.get(sc["category"], (0, 10**6))
+        if len(sc["narration"]) >= lo:
+            continue
+        prompt = f"""아래 뉴스 해설 대본을 {lo}~{hi}자(공백 포함)로 늘려 다시 쓰세요. 공손한 반말을 유지하고, 첫 문장과 마지막 문장의 역할은 그대로 두세요.
+[근거]에 없는 사건·숫자·발언·원인은 추가하지 말고, 쉬운 용어 풀이·생활 비유·"지켜볼 점"으로 늘리세요. 같은 말 반복 금지.
+JSON으로만 답하세요: {{"narration": "..."}}
+
+[근거]
+{sources}
+
+[대본]
+{sc['narration']}"""
+        try:
+            config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5)
+            res = generate_content_with_fallback(model=PRIMARY_TEXT_MODEL, contents=prompt, config=config)
+            new = re.sub(r"[*_#`]+", "", str(extract_json(res.text).get("narration") or "")).strip()
+            if len(new) > len(sc["narration"]):
+                sc["narration"] = new
+        except Exception as e:
+            print(f"[경고] {sc['category']} 분량 보강 실패: {str(e)[:100]}")
+
+
 def generate_checked_package(news_data: dict) -> tuple[dict, list[str]]:
     market = fetch_market_data()
     headlines = "\n".join(f"- {r['title']}" for rows in news_data.values() for r in rows)
@@ -1201,6 +1235,7 @@ def generate_checked_package(news_data: dict) -> tuple[dict, list[str]]:
             if best:
                 break
             raise
+        expand_short_scenes(pkg, sources)
         issues = check_rules(pkg, market) + check_numbers(pkg, sources) + check_with_ai(pkg, sources)
         print(f"[자동 검사 {attempt + 1}차] 문제 {len(issues)}건")
         if best is None or len(issues) < len(best[1]):
@@ -1404,8 +1439,8 @@ def _pixabay_photo(query: str, out_path: str, portrait: bool):
 
 
 PEOPLE_TAGS = {"woman", "man", "girl", "boy", "face", "portrait", "model", "child", "people"}
-MAX_CLIPS = 3          # 장면당 배경 영상 수
-CLIP_SECONDS = 5.0     # 이 간격으로 화면 전환
+MAX_CLIPS = 5          # 장면당 배경 영상 수
+CLIP_SECONDS = 4.0     # 이 간격으로 화면 전환
 
 
 def find_videos(query: str, out_prefix: str, category: str = "경제"):
@@ -1654,7 +1689,7 @@ def _draw_my_card(mode, scene_idx, category, text, char_img):
     draw = ImageDraw.Draw(img)
     box = (700, 200, 1840, 830) if mode == "long" else (70, 290, 1010, 800)
     draw = _white_card(img, box, outline=ACCENT_ORANGE, width=6)
-    _draw_centered_text(draw, (box[0], box[1] + 30, box[2], box[1] + 110), "내 한마디", load_korean_font(46), ACCENT_ORANGE + (255,))
+    _draw_centered_text(draw, (box[0], box[1] + 30, box[2], box[1] + 110), "이런 하루", load_korean_font(46), ACCENT_ORANGE + (255,))
     _draw_wrapped_centered(draw, (box[0] + 50, box[1] + 130, box[2] - 50, box[3] - 30), text, load_korean_font(64), INK_DARK + (255,), line_gap=22, max_lines=5)
     ci = char_img.copy()
     if mode == "long":
@@ -1800,51 +1835,48 @@ def _draw_top_chrome(img: Image.Image, scene_idx: int, category: str, mode: str)
         _draw_centered_text(draw, (x0, 170, x0 + pw, 242), badge_txt, pill_f, (255, 255, 255, 255), stroke_width=0)
 
 
+def _shadow_text(img: Image.Image, lines: list[str], font, cx: int, top: int, fill=(255, 255, 255, 255), gap: int = 14):
+    """외곽선·상자 없이 부드러운 그림자만 둔 큰 글씨"""
+    draw = ImageDraw.Draw(img)
+    pos, y = [], top
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        pos.append((cx - (bb[2] - bb[0]) // 2 - bb[0], y - bb[1], ln))
+        y += bb[3] - bb[1] + gap
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    for x, ty, ln in pos:
+        sd.text((x, ty + 4), ln, font=font, fill=(0, 0, 0, 255))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(7))
+    img.alpha_composite(shadow)
+    img.alpha_composite(shadow)
+    draw = ImageDraw.Draw(img)
+    for x, ty, ln in pos:
+        draw.text((x, ty), ln, font=font, fill=fill)
+
+
 def _draw_pill_subtitle(img: Image.Image, text: str, mode: str):
     _draw_photo_label(img, mode)
     clean = " ".join(str(text or "").split())
     if not clean:
         return
     w, h = img.size
+    font = load_korean_font(58 if mode == "long" else 66)
     draw = ImageDraw.Draw(img)
-    if mode == "long":
-        sf = load_korean_font(52)
-        lines = wrap_text(draw, clean, sf, 1180, stroke_width=0)
-        if len(lines) > 1:
-            sf = load_korean_font(44)
-            lines = wrap_text(draw, clean, sf, 1180, stroke_width=0)[:2]
-        sizes = [(ln, draw.textbbox((0, 0), ln, font=sf, stroke_width=0)) for ln in lines]
-        pad_x, pad_y = 44, 20
-        box_w = max(bb[2] - bb[0] for _, bb in sizes) + pad_x * 2
-        box_h = sum(bb[3] - bb[1] for _, bb in sizes) + max(len(sizes) - 1, 0) * 12 + pad_y * 2
-        x0 = (w - box_w) // 2
-        y1 = h - 38
-        y0 = y1 - box_h
-        draw.rounded_rectangle([(x0, y0), (x0 + box_w, y1)], radius=28, fill=(18, 20, 24, 245))
-        cy = y0 + pad_y
-        for ln, bb in sizes:
-            lw = bb[2] - bb[0]
-            draw.text((x0 + (box_w - lw) // 2 - bb[0], cy - bb[1]), ln, font=sf, fill=(255, 255, 255, 255), stroke_width=0, stroke_fill=(255, 255, 255, 255))
-            cy += (bb[3] - bb[1]) + 12
+    lines = wrap_text(draw, clean, font, 1400 if mode == "long" else w - 200)[:3]
+    heights = [draw.textbbox((0, 0), ln, font=font) for ln in lines]
+    total = sum(b[3] - b[1] for b in heights) + 14 * (len(lines) - 1)
+    bottom = h - 52 if mode == "long" else 1500
+    # 밝은 화면에서는 진한 글씨, 어두운 화면에서는 흰 글씨+그림자
+    under = img.crop((w // 4, bottom - total, w * 3 // 4, bottom)).convert("L").resize((1, 1)).getpixel((0, 0))
+    alpha = img.getpixel((w // 2, bottom - total))[3]
+    if under > 165 and alpha > 200:
+        y = bottom - total
+        for ln, bb in zip(lines, heights):
+            draw.text(((w - (bb[2] - bb[0])) // 2 - bb[0], y - bb[1]), ln, font=font, fill=INK_DARK + (255,))
+            y += bb[3] - bb[1] + 14
     else:
-        sf = load_korean_font(64)
-        lines = wrap_text(draw, clean, sf, w - 240, stroke_width=0)
-        if len(lines) > 2:
-            sf = load_korean_font(54)
-            lines = wrap_text(draw, clean, sf, w - 240, stroke_width=0)[:3]
-        sizes = [(ln, draw.textbbox((0, 0), ln, font=sf, stroke_width=0)) for ln in lines]
-        pad_x, pad_y = 38, 22
-        box_w = max(bb[2] - bb[0] for _, bb in sizes) + pad_x * 2
-        box_h = sum(bb[3] - bb[1] for _, bb in sizes) + max(len(sizes) - 1, 0) * 14 + pad_y * 2
-        x0 = (w - box_w) // 2
-        y1 = 1500
-        y0 = y1 - box_h
-        draw.rounded_rectangle([(x0, y0), (x0 + box_w, y1)], radius=28, fill=(18, 20, 24, 245))
-        cy = y0 + pad_y
-        for ln, bb in sizes:
-            lw = bb[2] - bb[0]
-            draw.text((x0 + (box_w - lw) // 2 - bb[0], cy - bb[1]), ln, font=sf, fill=(255, 255, 255, 255), stroke_width=0, stroke_fill=(255, 255, 255, 255))
-            cy += (bb[3] - bb[1]) + 14
+        _shadow_text(img, lines, font, w // 2, bottom - total)
 
 
 def _render_card_long(
@@ -1858,6 +1890,9 @@ def _render_card_long(
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
+    if ctype == "opening" and CURRENT_PHOTO:
+        cut = _render_photo_cut("long", scene_idx, category, {"title": spec["title"]}, None)
+        return cut
     if ctype == "opening":
         draw.ellipse((110, 220, 770, 880), fill=(244, 233, 212, 255))
         if char_img_info is not None:
@@ -2051,6 +2086,8 @@ def _render_card_shorts(
     draw = ImageDraw.Draw(img)
     ctype = spec["type"]
 
+    if ctype == "opening" and CURRENT_PHOTO:
+        return _render_photo_cut("shorts", 1, category, {"title": spec["title"]}, None)
     if ctype == "opening":
         if CURRENT_PHOTO:
             _glass_panel(img, (40, 260, w - 40, 575))
@@ -2135,20 +2172,35 @@ def _render_card_shorts(
 
 
 def _render_photo_cut(mode: str, scene_idx: int, category: str, spec: dict, char) -> Image.Image:
-    """사진을 꽉 채워 보여주는 컷: 아래쪽에 카드 핵심 문구만 표시"""
+    """영상(사진) 위에 상자 없이 큰 핵심 문구"""
     w, h = (1920, 1080) if mode == "long" else (1080, 1920)
     img = photo_background(CURRENT_PHOTO["path"], w, h, dim=25)
     headline = spec.get("title") or spec.get("top_text") or spec.get("eyebrow") or category
-    box = (80, 700, 1400, 900) if mode == "long" else (60, 960, w - 60, 1250)
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.rounded_rectangle(box, radius=28, fill=(10, 12, 18, 205))
-    ld.rectangle((box[0], box[1] + 36, box[0] + 14, box[3] - 36), fill=ACCENT_ORANGE + (255,))
-    img.alpha_composite(layer)
+    font = load_korean_font(104 if mode == "long" else 96)
+    lines = wrap_text(ImageDraw.Draw(img), headline, font, w - (360 if mode == "long" else 140))[:2]
+    _shadow_text(img, lines, font, w // 2, 390 if mode == "long" else 720, gap=30)
+    _draw_top_chrome(img, scene_idx, category, mode=mode)
+    return img
+
+
+def _render_plain_cut(mode: str, scene_idx: int, category: str, label: str = "") -> Image.Image:
+    """영상(사진)만 보여주는 컷. 이야기 구간에는 작은 안내 문구"""
+    w, h = (1920, 1080) if mode == "long" else (1080, 1920)
+    img = photo_background(CURRENT_PHOTO["path"], w, h, dim=60 if label else 25)
+    if label:
+        _shadow_text(img, [label], load_korean_font(40), w // 2, 190 if mode == "long" else 330, fill=(232, 226, 214, 255))
+    _draw_top_chrome(img, scene_idx, category, mode=mode)
+    return img
+
+
+def _render_word_cut(mode: str, scene_idx: int, category: str, spec: dict) -> Image.Image:
+    """영상과 대비되는 깨끗한 밝은 화면 + 큰 글씨 (반전 카드)"""
+    w, h = (1920, 1080) if mode == "long" else (1080, 1920)
+    img = Image.new("RGBA", (w, h), (247, 245, 240, 255))
     draw = ImageDraw.Draw(img)
-    _draw_wrapped_centered(draw, (box[0] + 40, box[1] + 10, box[2] - 40, box[3] - 10), headline, load_korean_font(68), (255, 255, 255, 255), line_gap=20, max_lines=2)
-    if mode == "long" and char:
-        img.alpha_composite(*char)
+    y0 = 200 if mode == "long" else 420
+    _draw_wrapped_centered(draw, (90, y0, w - 90, y0 + 220), spec["top_text"], load_korean_font(70), INK_MUTED + (255,), line_gap=20, max_lines=2)
+    _draw_wrapped_centered(draw, (90, y0 + 260, w - 90, y0 + 620), spec["bottom_text"], load_korean_font(128 if mode == "long" else 100), ACCENT_ORANGE + (255,), line_gap=34, max_lines=2)
     _draw_top_chrome(img, scene_idx, category, mode=mode)
     return img
 
@@ -2209,8 +2261,15 @@ def render_infographic_frames(
             mini_map[is_open] = (mini, ((850 if right else 230) - mw // 2, 1295 - mh - lift))
 
     def build(slide, is_open):
+        global CURRENT_PHOTO
         if isinstance(slide, tuple):
-            return _render_photo_cut(mode, scene_idx, category, deck[slide[1]], mini_map[is_open])
+            if slide[0] == "plain":
+                return _render_plain_cut(mode, scene_idx, category)
+            return _render_photo_cut(mode, scene_idx, category, deck[slide[1]], None)
+        if slide == "my" and CURRENT_PHOTO:
+            return _render_plain_cut(mode, scene_idx, category, "예를 들어, 이런 하루")
+        if isinstance(slide, int) and slide > 0 and CURRENT_PHOTO and deck[slide]["type"] == "twist":
+            return _render_word_cut(mode, scene_idx, category, deck[slide])
         if slide == "my":
             return _draw_my_card(mode, scene_idx, category, my_line, char_map[is_open][0])
         spec = deck[slide]
@@ -2219,7 +2278,6 @@ def render_infographic_frames(
             return _render_card_long(spec, scene_idx, category, char)
         if slide == 0:
             return _render_card_shorts(spec, category, char)
-        global CURRENT_PHOTO
         photo, CURRENT_PHOTO = CURRENT_PHOTO, None
         try:
             card = _render_card_shorts(spec, category, None)
@@ -2252,15 +2310,25 @@ def render_infographic_frames(
         else:
             slide = 1 + min(n_cards - 1, int((sub_idx - opening_cut) * n_cards / remain_subs))
         slide_of_sub.append(slide)
-    # 새 카드가 시작될 때 첫 자막은 사진 전체 화면 (그 카드 자막이 2개 이상일 때만)
+    # 영상 배경이면 같은 화면이 이어지지 않게: 큰 핵심어 -> 카드 -> 영상만 순으로 전환
     if CURRENT_PHOTO:
         plan = list(slide_of_sub)
-        for i, slide in enumerate(plan):
-            if (isinstance(slide, int) and slide > 0 and (i == 0 or plan[i - 1] != slide)
-                    and i + 1 < len(plan) and plan[i + 1] != "my"
-                    and deck[slide].get("reveal", 1) == 1
-                    and (plan[i + 1] == slide or deck[plan[i + 1]].get("title") == deck[slide].get("title"))):
-                slide_of_sub[i] = ("photo", slide)
+
+        def group(x):
+            return (deck[x]["type"], deck[x].get("title")) if isinstance(x, int) else x
+
+        i = 0
+        while i < len(plan):
+            j = i
+            while j < len(plan) and group(plan[j]) == group(plan[i]):
+                j += 1
+            if isinstance(plan[i], int) and plan[i] > 0 and j - i >= 2 and deck[plan[i]]["type"] != "twist":
+                slide_of_sub[i] = ("photo", plan[i])
+                if j - i >= 3:
+                    slide_of_sub[j - 1] = ("plain", 0)
+                    if j - i >= 5:
+                        slide_of_sub[i + 2] = ("plain", 0)
+            i = j
     for sub_idx, sub_text in enumerate(sub_chunks):
         slide = slide_of_sub[sub_idx]
         for is_open in (False, True):
@@ -2755,12 +2823,12 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
                 f"[장면 {i} - {sc['category']} / {sc['emotion']}] {sc['subtitle']}",
                 f"인포그래픽 카드 구성: opening -> {card_types}",
                 sc["narration"],
-                f"내 한마디: {sc['my_line']}",
+                f"이야기: {sc['my_line']}",
                 "",
             ]
         )
     sh = pkg["shorts"]
-    lines.extend(["=== 쇼츠 대본 ===", f"쇼츠 분야: {sh['category']}", f"쇼츠 제목: {sh['title']}", sh["narration"], f"내 한마디: {sh['my_line']}", ""])
+    lines.extend(["=== 쇼츠 대본 ===", f"쇼츠 분야: {sh['category']}", f"쇼츠 제목: {sh['title']}", sh["narration"], f"이야기: {sh['my_line']}", ""])
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return out_path
