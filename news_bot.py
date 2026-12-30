@@ -1290,6 +1290,12 @@ PHOTOS_DIR = os.path.join(ASSETS_DIR, "photos")
 PHOTO_UA = {"User-Agent": "FactCheckNewsBot/1.0 (personal YouTube news bot)"}
 CURRENT_PHOTO = None          # {"path", "label", "credit"}
 USED_PHOTOS = set()
+PHOTO_LOG = []                # 텔레그램 보고용
+# 검색어로 못 찾았을 때 쓰는 분야별 기본 검색어 (키 없이 커먼즈에서 검색)
+DEFAULT_PHOTO_QUERY = {
+    "경제": "Seoul skyline", "IT": "semiconductor wafer", "국제": "container port",
+    "정치": "National Assembly Korea", "사회": "Seoul street", "연예": "concert stage",
+}
 
 
 def _save_photo(url: str, out_path: str) -> bool:
@@ -1397,23 +1403,27 @@ def _pixabay_photo(query: str, out_path: str, portrait: bool):
     }
 
 
-def find_photo(subject: str, query: str, out_path: str, portrait: bool = False):
+def find_photo(subject: str, query: str, out_path: str, portrait: bool = False, category: str = "경제"):
     """실패하면 None -> 기존 카드+일러스트 화면 그대로 사용"""
     steps = (
         ("내 사진", lambda: _local_photo(f"{subject} {query}")),
         ("커먼즈", lambda: _commons_photo(subject, out_path)),
         ("Pixabay", lambda: _pixabay_photo(query, out_path, portrait)),
+        ("커먼즈(검색어)", lambda: _commons_photo(query, out_path)),
+        ("커먼즈(기본)", lambda: _commons_photo(DEFAULT_PHOTO_QUERY.get(category, "Seoul skyline"), out_path)),
     )
     for name, step in steps:
         try:
             found = step()
             if found:
                 print(f"[사진] {name}: {subject or query}")
+                PHOTO_LOG.append(f"{category}: {name}")
                 return found
         except Exception as e:
             msg = str(e).replace(PIXABAY_API_KEY, "***") if PIXABAY_API_KEY else str(e)
             print(f"[경고] {name} 사진 실패: {msg[:120]}")
     print(f"[사진] 없음, 일러스트 화면 사용: {subject or query}")
+    PHOTO_LOG.append(f"{category}: 없음")
     return None
 
 
@@ -2691,7 +2701,7 @@ def main():
         sub_chunks = news_subs + (split_subtitles(sc["my_line"], max_chars=28) if sc["my_line"] else [])
         segments, audio_dur = compute_mouth_and_sub_segments(fast_wav, sub_chunks, chunk_ms=80)
 
-        CURRENT_PHOTO = find_photo(sc["photo_subject"], sc["photo_query"], f"{prefix}_photo.jpg")
+        CURRENT_PHOTO = find_photo(sc["photo_subject"], sc["photo_query"], f"{prefix}_photo.jpg", category=sc["category"])
         if CURRENT_PHOTO:
             credits.append(CURRENT_PHOTO["credit"])
             if idx == 1:
@@ -2854,6 +2864,11 @@ def main():
                 "",
             ]
         )
+
+    msg_parts.append(f"<b>사진:</b> {html.escape(', '.join(PHOTO_LOG))}")
+    if not PIXABAY_API_KEY:
+        msg_parts.append("⚠️ PIXABAY_API_KEY가 전달되지 않았어요 (Secrets와 yml env 확인)")
+    msg_parts.append("")
 
     if issues:
         msg_parts.append(f"<b>자동 검사 확인 필요 ({len(issues)}건):</b>")
