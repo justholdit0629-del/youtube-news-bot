@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import wave
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -124,6 +125,56 @@ CACHED_ALL_MODELS = None
 RESOLVED_FONT_PATH = None
 FONT_SEARCH_DONE = False
 CREAM_BG_CACHE = {}
+
+
+# 고정 용어 사전: (비유, 진짜 뜻). 화면 자막과 대본이 같은 설명을 씀
+GLOSSARY = {
+    "환율": ("돈끼리 바꾸는 가격표", "1달러를 사는 데 드는 원화"),
+    "기준금리": ("모든 이자의 출발선", "한국은행 같은 중앙은행이 정하는 금리"),
+    "금리": ("돈을 빌리는 값", "빌린 돈에 붙는 이자의 비율"),
+    "물가": ("장바구니의 몸무게", "물건값의 전반적인 수준"),
+    "인플레이션": ("같은 돈이 홀쭉해지는 것", "물가가 계속 오르는 현상"),
+    "주식": ("회사를 작게 자른 조각", "사면 그 회사의 작은 주인"),
+    "채권": ("이자가 적힌 차용증", "나라나 회사가 돈을 빌리며 발행"),
+    "관세": ("국경 통과료", "수입품에 붙는 세금"),
+    "코스피": ("큰 회사들의 평균 성적표", "국내 대표 주식시장 지수"),
+    "코스닥": ("성장 기업들의 성적표", "기술·중소기업이 많은 주식시장"),
+    "나스닥": ("미국 기술주의 성적표", "기술기업이 많은 미국 주식시장"),
+    "국채": ("나라가 쓴 차용증", "정부가 돈을 빌리려고 발행"),
+    "반도체": ("전자제품의 두뇌", "정보를 계산하고 저장하는 부품"),
+    "추경": ("나라의 추가 가계부", "정해진 예산에 더 보태는 예산"),
+    "국제유가": ("기름의 도매 가격표", "원유를 사고파는 값"),
+}
+JOKE_BLOCK = re.compile(r"사망|숨[진졌]|전쟁|공습|참사|사고|화재|범죄|살해|피해|해고|실직|희생|재난|파산|빚")
+
+
+def find_terms(sub_chunks: list[str], used: set, limit: int = 2) -> dict:
+    """장면에서 처음 나오는 용어 위치 {자막번호: 용어}. used는 영상 전체에서 중복 방지"""
+    found, count = {}, 0
+    for i, chunk in enumerate(sub_chunks):
+        for term in GLOSSARY:  # 긴 말(기준금리)이 먼저 오도록 사전 순서 유지
+            if term in chunk and term not in used and count < limit and i not in found:
+                used.add(term)
+                if term == "기준금리":
+                    used.add("금리")
+                found[i] = term
+                if i + 1 < len(sub_chunks):
+                    found.setdefault(i + 1, term)
+                count += 1
+    return found
+
+
+def _draw_term_banner(img: Image.Image, term: str, mode: str):
+    w, _ = img.size
+    y = 775 if mode == "long" else 1270
+    font = load_korean_font(46 if mode == "long" else 48)
+    draw = ImageDraw.Draw(img)
+    text = f"{term} = {GLOSSARY[term][0]}"
+    bb = draw.textbbox((0, 0), text, font=font)
+    if not CURRENT_PHOTO:  # 밝은 카드 화면에서는 어두운 띠가 있어야 읽힘
+        half = (bb[2] - bb[0]) // 2 + 30
+        draw.rounded_rectangle((w // 2 - half, y - 16, w // 2 + half, y + bb[3] - bb[1] + 18), radius=24, fill=(38, 44, 50, 255))
+    _shadow_text(img, [text], font, w // 2, y, fill=(255, 226, 170, 255))
 
 
 def get_env(name: str, required: bool = True) -> str:
@@ -869,8 +920,9 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
     ]
     picked_pattern, picked_guide, picked_focus, default_thumb_theme = VIRAL_ROTATION[rot_idx]
 
+    glossary = "\n".join(f"- {k}: {a} ({b})" for k, (a, b) in GLOSSARY.items())
     prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 초등학생 고학년도 웃으면서 이해하게 풀어주는 유튜브 인포그래픽 뉴스쇼 '{CHANNEL_NAME}' 작가입니다.
-아래 6대 분야 뉴스를 바탕으로 **약 10분 분량의 롱폼 대본(6개 장면)**과 각 장면의 인포그래픽 카드 구성, 쇼츠 대본을 JSON으로 작성하세요.
+아래 뉴스를 바탕으로 **약 11분 롱폼 대본(핵심 주제 이슈 3~4개 + 분야별 한눈 정리 1개)**과 각 장면의 인포그래픽 카드 구성, 쇼츠 대본을 JSON으로 작성하세요.
 
 [오늘 수집된 뉴스]
 {news_summary}
@@ -881,7 +933,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
 [제목·썸네일 설계 규칙 — 최우선]
 - **오늘 지정된 제목 패턴:** {picked_pattern}
   - 작성 가이드: {picked_guide}
-- **오늘 1순위 메인 소재:** {picked_focus} (단순 코스피·주가 등락보다 오늘 기사 중 가장 임팩트 있는 구체적 사건을 메인으로 잡으세요.)
+- **오늘 1순위 메인 소재:** {picked_focus} (단순 코스피·주가 등락보다 오늘 기사 중 가장 임팩트 있는 구체적 사건을 메인 주제로 잡고, 본편 전체를 그 주제로 채우세요.)
 - **절대 금지 클리셰:** "코스피는 올랐는데", "주가는 올랐는데", "내 통장만 얼어붙은", "내 계좌 왜 이래", "금리는 그대로인데 내 대출 이자가 오른 이유" 같은 뻔한 문장은 절대 쓰지 마세요.
 - **필수 철칙:**
   1. 반드시 오늘 수집된 기사 헤드라인에 실제로 존재하는 **구체적 고유명사(기업명·국가명·기관명·산업명·현장)**를 제목에 포함하세요. 기사에 없는 과장(손절, 폭망 등)은 금지합니다.
@@ -899,24 +951,19 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
 - 처음 20초(약 180자) 안에: ① 이해에 필요한 배경 한 줄 ② 시청자에게 걸린 것 ③ 아직 안 밝힌 궁금증 하나. 답은 첫 조각만 주고 핵심 이유는 그 장면 뒷부분에서 "아까 말한"으로 회수하세요.
 - 장면마다 '반대로', '그런데'로 흐름이 꺾이는 대비를 한 번 넣으세요.
 - 빠른 짧은 문장 구간과 차분한 설명 구간을 번갈아 쓰세요.
-- 경제~사회 장면의 마지막 문장은 다음 장면이 궁금해지는 한 줄로 끝내고, 연예 장면 끝에서 첫 장면의 핵심을 한 문장으로 회수한 뒤 밝게 마무리하세요.
+- 이슈 장면의 마지막 문장은 다음 이슈가 궁금해지는 질문 하나로 끝내세요.
 - 같은 말 반복과 늘어지는 설명은 빼세요.
 
-[편성 및 10분 분량 원칙]
-- 순서: 경제·증시(국내+영문 글로벌 경제) → IT·반도체 → 국제 → 정치 → 사회 → 연예
-- **지수·숫자 낭독 금지 (매우 중요):**
-  - 코스피·코스닥·S&P500·나스닥·환율의 **정확한 지수 숫자나 소수점(%)은 절대 쓰지 마세요.**
-  - 반드시 [시세 데이터]의 흐름만 받아서 **"코스피는 상승 마감했고, 코스닥은 하락 마감했어"**, **"미국 증시는 상승으로 마쳤어"**처럼 자연스러운 방향성으로만 말하세요.
-  - 본문 전체에서도 소수점이 들어간 복잡한 숫자(예: 100.0, 2,599.53)는 쓰지 말고, 꼭 필요한 큰 금액만 "약 230조 원", "3퍼센트대"처럼 읽기 쉽게 풀어서 쓰세요.
-- **경제 장면(국내+글로벌 통합 해설):**
-  - 첫 문장: 롱폼 제목의 대상·사건을 그대로 이어받아 시작하세요.
-  - `[영문 글로벌 경제]` 외신 헤드라인 중 핵심 이슈 1~2개를 자연스러운 한국어로 번역·해설해 내 대출·생활비와 연결 지어 설명하세요. (영어 원문을 그대로 읽지 말고 반드시 쉬운 한국어로 풀어서 말하세요.)
-- **장면별 목표 분량(공백 포함, 1.3배속 약 10분 달성용):**
-  - 경제: **1,500~1,800자** (국내 + 영문 글로벌 경제 번역 해설 포함)
-  - IT·국제·정치·사회: **각 800~950자**
-  - 연예: **550~700자** ("내일 같이 볼 것" 한 문장으로 마무리)
-  - 쇼츠 narration: **280~350자**
-- 카드 개수: 경제는 **5개**, 나머지는 **4개** (모든 장면에 "steps" 카드 최소 1개 포함).
+[편성 원칙 — 시청자는 경제를 처음 보는 사람]
+- 본편(role="issue") 3~4개: **모두 제목·썸네일 주제와 실제로 관련 있는 이슈**만 고르세요. 순서는 ① 무슨 일 → ② 왜(근거에 있는 이유만) → ③ 우리 집에는.
+  - 관련 이슈가 3개뿐이면 3개만. 억지로 잇거나, 근거에 없는 인과관계를 만들지 마세요. 관련만 있고 원인이 아니면 "같은 흐름의 소식"이라고만 하세요.
+  - 1번 첫 문장은 제목의 대상·사건으로 시작하세요. 마지막 이슈는 "오늘 세 줄 정리"로 끝내세요.
+  - 2번과 마지막 이슈 안에 O/X 퀴즈를 하나씩 넣고, 몇 문장 뒤에 정답을 근거와 함께 알려주세요.
+- 마지막(role="brief") 1개: 본편에서 안 다룬 분야별 소식을 분야당 한두 문장. 카드는 "steps" 2개(각 3항목), 항목은 "분야: 핵심" 형식.
+- 분량(공백 포함): issue 장면 각 **850~1,100자**, brief **600~900자**, 쇼츠 narration 280~350자.
+- 카드: issue 장면은 4개("steps" 1개 이상).
+- 지수·환율의 정확한 숫자와 소수점은 쓰지 말고 [시세 데이터]의 방향만 말하세요. 큰 금액은 "약 230조 원"처럼 읽기 쉽게.
+- 영문 헤드라인은 쉬운 한국어로 풀어서 말하세요.
 - 종목 추천·목표가·매수/매도 시점 단정·수익 보장 표현은 금지합니다.
 
 [쇼츠 원칙 — 롱폼과 다른 경제/산업 이슈]
@@ -942,10 +989,18 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   - 눈에 그려지게 쓰세요(마트 계산대, 퇴근길 버스, 아이 학원비 문자, 밤에 켠 가계부 앱 등). 장면마다 다른 장소와 인물을 쓰세요.
   - 아래 [내 프로필]은 상황 설정에 참고만 하세요. 숫자·금액·시각은 넣지 말고, 공포를 부추기거나 투자·상품을 권하지 마세요. 정치는 어느 편도 들지 마세요.
   - narration에는 my_line 내용을 넣지 마세요.
-2. 초등 고학년 눈높이 & 내 지갑 체감 해설:
-  - 어려운 경제·정치·IT 전문 용어가 나오면 일상 비유로 바로 풀고, 대출 이자·장바구니 물가·월급 등 생활 체감 영향을 꼭 넣으세요.
-3. FUN & 사이다 풍자:
-  - 욕설·인신공격·단정적 비방 없이, 황당한 현상·모순을 재치 있게 꼬집어 노란딱지(광고 제한)에 안전하게 쓰세요.
+2. 눈높이: 경제에 관심 없던 주부·부모·직장인이 설거지하며 들어도 이해되게.
+  - 어려운 말은 처음 나올 때 한 번만 "비유 → 진짜 뜻 → 우리 집 예시" 순서로 푸세요. 장면당 새 용어 2개까지.
+  - 아래 [용어 사전]에 있는 말은 그 비유를 그대로 쓰세요. 사전에 없는 말은 되도록 쉬운 말로 바꾸세요.
+  - 생활 영향은 "오를 수 있어"처럼 가능성으로 말하고 단정하지 마세요.
+  - 특정 성별·직업을 '모르는 사람'처럼 부르거나 가르치려 들지 마세요.
+[용어 사전]
+{glossary}
+3. 웃음(punchline): 감정이 아니라 논리의 반전(거창한 말 → 소박한 현실 한 줄)으로만.
+  - 그 장면 근거에 맞는 짧은 문장(45자 이내), 마침표로 끝. 영상 전체에서 최대 2개, 나머지 장면은 빈 문자열.
+  - 감탄사(아이고, 허허, 대박), 느낌표, 물음표, 말줄임표 금지. 새 사실·숫자 추가 금지. 뒤에 설명 붙이지 않기.
+  - 전쟁·사고·사망·범죄·해고·빚 같은 소재의 장면에는 넣지 마세요. 사람·집단을 놀리지 마세요.
+  - narration에는 punchline 내용을 넣지 마세요.
 4. 인포그래픽 카드(cards) 문구 규칙:
   - 화면에 크게 들어가므로 **짧고 강렬한 명사형·구어체 요약(18자 안팎)**으로 쓰세요.
   - 사용할 수 있는 카드 type 5가지:
@@ -972,7 +1027,9 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   "thumbnail_line2": "결정타 둘째 줄 6~10자",
   "long_scenes": [
     {{
+      "role": "issue",
       "category": "경제",
+      "punchline": "",
       "subtitle": "오프닝 화면에 뜰 굵은 장면 제목 (22자 이내)",
       "emotion": "neutral",
       "narration": "첫 문장은 제목의 약속으로 시작하고 20초 안에 답의 첫 조각을 주는 쉬운 해설 (공손한 반말)",
@@ -1006,7 +1063,7 @@ def generate_story_package(news_data: dict, market_data: str = "", feedback: str
   }}
 }}
 
-long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 순서)여야 합니다."""
+long_scenes는 role이 "issue"인 장면 3~4개 뒤에 role이 "brief"인 장면 1개입니다. category는 그 이슈의 분야, brief의 category는 "한눈에"입니다. brief의 my_line과 punchline은 빈 문자열입니다."""
 
     if feedback:
         prompt += "\n\n[이전 대본의 문제 - 반드시 고치고, 근거를 댈 수 없는 내용은 빼세요]\n" + feedback
@@ -1028,7 +1085,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
         raise RuntimeError("Gemini 응답에 long_scenes가 비어 있습니다.")
 
     normalized_scenes = []
-    for idx, sc in enumerate(long_scenes[:6]):
+    for idx, sc in enumerate(long_scenes[:5]):
         cat = str(sc.get("category") or (CATEGORIES[idx] if idx < len(CATEGORIES) else "이슈")).strip()
         emotion = str(sc.get("emotion") or "neutral").strip().lower()
         if emotion not in VALID_EMOTIONS:
@@ -1040,9 +1097,16 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
         cards = _normalize_cards(sc.get("cards"), cat, subtitle, narration)
         my_line = re.sub(r"[*_#`]+", "", str(sc.get("my_line") or "")).strip()[:240]
 
+        role = "brief" if str(sc.get("role") or "").strip() == "brief" else "issue"
+        punch = re.sub(r"[*_#`!?…]+|\.{2,}", "", str(sc.get("punchline") or "")).strip().rstrip(".")[:60]
+        jokes = sum(1 for x in normalized_scenes if x["punchline"])
+        if role == "brief" or jokes >= 2 or JOKE_BLOCK.search(narration):
+            punch = ""
         normalized_scenes.append(
             {
-                "my_line": my_line,
+                "role": role,
+                "punchline": punch + "." if punch else "",
+                "my_line": "" if role == "brief" else my_line,
                 "photo_subject": str(sc.get("photo_subject") or "").strip()[:60],
                 "photo_query": str(sc.get("photo_query") or "").strip()[:60],
                 "category": cat,
@@ -1056,7 +1120,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
     if not normalized_scenes:
         raise RuntimeError("유효한 long_scenes 낭독 대사가 없습니다.")
 
-    normalized_scenes.sort(key=lambda x: CATEGORIES.index(x["category"]) if x["category"] in CATEGORIES else len(CATEGORIES))
+    normalized_scenes.sort(key=lambda x: x["role"] == "brief")
 
     shorts = pkg.get("shorts") or {}
     sh_emotion = str(shorts.get("emotion") or "surprised").strip().lower()
@@ -1083,7 +1147,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
 
     return {
         "title": str(pkg.get("title") or f"{TODAY_STR} 오늘의 핵심 뉴스").strip(),
-        "description": str(pkg.get("description") or f"{TODAY_STR} 주요 6대 분야 뉴스 정리").strip(),
+        "description": str(pkg.get("description") or f"{TODAY_STR} 핵심 주제와 분야별 뉴스 정리").strip(),
         "tags": pkg.get("tags") or ["오늘의뉴스", "경제뉴스", "미국증시", CHANNEL_NAME],
         "thumbnail_theme": thumb_theme,
         "thumbnail_top": str(pkg.get("thumbnail_top") or "오늘 핵심 이슈").strip()[:14],
@@ -1108,14 +1172,7 @@ long_scenes 배열은 정확히 6개(경제, IT, 국제, 정치, 사회, 연예 
 # ============================================================
 # 6-2. 자동 검사 (숫자 대조 · 영문 단위 환산 · 10분 분량 · AI 교차 검사)
 # ============================================================
-LENGTH_RANGE = {
-    "경제": (1350, 2000),
-    "IT": (700, 1100),
-    "국제": (700, 1100),
-    "정치": (700, 1100),
-    "사회": (700, 1100),
-    "연예": (450, 800),
-}
+LENGTH_RANGE = {"issue": (800, 1200), "brief": (500, 950)}
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
 
@@ -1124,7 +1181,7 @@ def _script_texts(pkg: dict) -> list[tuple[str, str]]:
         if isinstance(v, str):
             return [v]
         if isinstance(v, dict):
-            return [t for k, x in v.items() if k not in ("type", "symbol", "emotion", "category", "photo_subject", "photo_query") for t in flat(x)]
+            return [t for k, x in v.items() if k not in ("type", "symbol", "emotion", "category", "photo_subject", "photo_query", "role") for t in flat(x)]
         if isinstance(v, list):
             return [t for x in v for t in flat(x)]
         return []
@@ -1161,12 +1218,14 @@ def check_numbers(pkg: dict, sources: str) -> list[str]:
 def check_rules(pkg: dict, market_data: str) -> list[str]:
     issues = [] if market_data else ["시세 조회 실패: 증시 흐름을 확인할 수 없음"]
     for sc in pkg["long_scenes"]:
-        lo, hi = LENGTH_RANGE.get(sc["category"], (0, 10**6))
+        lo, hi = LENGTH_RANGE[sc["role"]]
         if not lo <= len(sc["narration"]) <= hi:
             issues.append(f"[{sc['category']}] 분량 {len(sc['narration'])}자 (기준 {lo}~{hi}자)")
-    missing = [c for c in CATEGORIES if c not in [sc["category"] for sc in pkg["long_scenes"]]]
-    if missing:
-        issues.append(f"빠진 장면: {', '.join(missing)}")
+    roles = [sc["role"] for sc in pkg["long_scenes"]]
+    if roles.count("issue") < 3:
+        issues.append(f"본편 이슈가 {roles.count('issue')}개뿐 (관련 기사가 적은 날인지 확인)")
+    if "brief" not in roles:
+        issues.append("분야별 한눈 정리 장면이 없음")
     for where, text in _script_texts(pkg):
         hit = re.search(r"목표\s?주?가|매수\s?타이밍|매도\s?타이밍|추천\s?종목|수익\s?보장|지금\s?(사세요|사야|팔아야|담아)", text)
         if hit:
@@ -1179,7 +1238,8 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
     prompt = f"""당신은 깐깐한 팩트체커입니다. 아래 [근거]만 사용해 [대본]을 검사하세요. 당신의 기억은 근거가 아닙니다.
 영문 헤드라인을 한국어로 자연스럽게 번역·요약한 것은 정상입니다.
 문제로 볼 것: 근거에 없는 사건·발언·원인 설명, 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
-헤드라인에 없는 큰따옴표 발언, 기사에 없는 '큰손 매도·급변·손절' 과장, my_line이 '예를 들어'로 시작하지 않거나 가상 이야기를 실제 겪은 일처럼 말한 것. 비유, 감상, 일반 용어 설명, 질문, '예를 들어'로 시작하는 가상 생활 장면은 문제가 아닙니다.
+헤드라인에 없는 큰따옴표 발언, 기사에 없는 '큰손 매도·급변·손절' 과장, my_line이 '예를 들어'로 시작하지 않거나 가상 이야기를 실제 겪은 일처럼 말한 것. 비유, 감상, 일반 용어 설명, 질문, O/X 퀴즈, 새 사실이 없는 가벼운 반전 한 줄, '예를 들어'로 시작하는 가상 생활 장면은 문제가 아닙니다.
+서로 다른 기사를 근거 없이 원인과 결과로 이은 것은 문제입니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -1201,7 +1261,7 @@ JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 def expand_short_scenes(pkg: dict, sources: str) -> None:
     """분량이 모자란 장면만 근거 안에서 다시 늘려 씀 (장면당 1회)"""
     for sc in pkg["long_scenes"]:
-        lo, hi = LENGTH_RANGE.get(sc["category"], (0, 10**6))
+        lo, hi = LENGTH_RANGE[sc["role"]]
         if len(sc["narration"]) >= lo:
             continue
         prompt = f"""아래 뉴스 해설 대본을 {lo}~{hi}자(공백 포함)로 늘려 다시 쓰세요. 공손한 반말을 유지하고, 첫 문장과 마지막 문장의 역할은 그대로 두세요.
@@ -1261,9 +1321,9 @@ def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
         "text": text,
         "model_id": ELEVENLABS_MODEL,
         "voice_settings": {
-            "stability": 0.30,
+            "stability": 0.55,
             "similarity_boost": 0.78,
-            "style": 0.65,
+            "style": 0.0,
             "use_speaker_boost": True,
         },
     }
@@ -1312,6 +1372,36 @@ def speed_up_audio(in_mp3: str, out_wav: str, speed: float = AUDIO_SPEED) -> str
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg 오디오 배속 변환 실패: {res.stderr}")
     return out_wav
+
+
+def append_silence(wav_path: str, seconds: float):
+    with wave.open(wav_path, "rb") as r:
+        params, data = r.getparams(), r.readframes(r.getnframes())
+    pad = b"\x00" * (int(params.framerate * seconds) * params.nchannels * params.sampwidth)
+    with wave.open(wav_path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(data + pad)
+
+
+def synthesize_scene_audio(sc: dict, prefix: str) -> str:
+    """해설 -> (쉼) -> 반전 한 줄 -> (쉼) -> 이야기. 반전은 따로 읽혀 앞말의 억양이 안 섞임"""
+    parts = [t for t in (sc["narration"], sc.get("punchline", ""), sc["my_line"]) if t]
+    wavs = []
+    for n, text in enumerate(parts):
+        mp3, wav = f"{prefix}_part{n}.mp3", f"{prefix}_part{n}.wav"
+        synthesize_tts(text, mp3)
+        speed_up_audio(mp3, wav, speed=AUDIO_SPEED)
+        if n < len(parts) - 1:
+            append_silence(wav, 0.4)
+        wavs.append(wav)
+    out = f"{prefix}_voice.wav"
+    with wave.open(out, "wb") as w:
+        for n, path in enumerate(wavs):
+            with wave.open(path, "rb") as r:
+                if n == 0:
+                    w.setparams(r.getparams())
+                w.writeframes(r.readframes(r.getnframes()))
+    return out
 
 
 # ============================================================
@@ -1438,9 +1528,9 @@ def _pixabay_photo(query: str, out_path: str, portrait: bool):
     }
 
 
-PEOPLE_TAGS = {"woman", "man", "girl", "boy", "face", "portrait", "model", "child", "people"}
+PEOPLE_TAGS = {"3d", "animation", "cartoon", "character", "avatar", "woman", "man", "girl", "boy", "face", "portrait", "model", "child", "people"}
 MAX_CLIPS = 5          # 장면당 배경 영상 수
-CLIP_SECONDS = 4.0     # 이 간격으로 화면 전환
+CLIP_SECONDS = 8.0     # 이 간격으로 화면 전환
 
 
 def find_videos(query: str, out_prefix: str, category: str = "경제"):
@@ -2205,6 +2295,49 @@ def _render_word_cut(mode: str, scene_idx: int, category: str, spec: dict) -> Im
     return img
 
 
+def _render_clean_card(mode: str, scene_idx: int, category: str, spec: dict) -> Image.Image:
+    """영상 위에 상자·아이콘 없이 글만. 항목이 늘어나도 기존 글자 위치는 그대로"""
+    w, h = (1920, 1080) if mode == "long" else (1080, 1920)
+    img = photo_background(CURRENT_PHOTO["path"], w, h, dim=60)
+    kind = spec["type"]
+    title = spec.get("title") or spec.get("top_text") or spec.get("eyebrow") or category
+    if kind == "twist":
+        rows = [spec.get("bottom_text", "")]
+    elif kind == "compare":
+        rows = [f"{spec['left_label']}  {spec['left_text']}", f"{spec['right_label']}  {spec['right_text']}"]
+    elif kind == "stat":
+        rows = [spec.get("big_text", ""), spec.get("caption", "")]
+    else:
+        rows = list(spec.get("items") or [])
+    visible = spec.get("reveal", len(rows)) if kind == "steps" else len(rows)
+    if kind == "steps":
+        rows = [f"{i}. {t}" for i, t in enumerate(rows, start=1)]
+
+    max_w = w - (300 if mode == "long" else 140)
+    draw = ImageDraw.Draw(img)
+
+    def fit(text: str, size: int):
+        font = load_korean_font(size)
+        while size > 40 and draw.textbbox((0, 0), text, font=font)[2] > max_w:
+            size -= 4
+            font = load_korean_font(size)
+        return font, wrap_text(draw, text, font, max_w)[:2]
+
+    y = 210 if mode == "long" else 430
+    font, lines = fit(title, 56 if mode == "long" else 58)
+    _shadow_text(img, lines, font, w // 2, y, fill=(236, 212, 192, 255))
+    y += 150 if mode == "long" else 190
+    big = kind in ("twist", "stat")
+    for i, text in enumerate(rows):
+        size = (96 if mode == "long" else 88) if big and i == 0 else (64 if mode == "long" else 62)
+        font, lines = fit(text, size)
+        if i < visible and lines:
+            _shadow_text(img, lines, font, w // 2, y)
+        y += max(len(lines), 1) * (font.size + 16) + (44 if mode == "long" else 60)
+    _draw_top_chrome(img, scene_idx, category, mode=mode)
+    return img
+
+
 def expand_slide_deck(title: str, cards: list[dict]) -> list[dict]:
     deck = [{"type": "opening", "title": title}]
     for c in cards:
@@ -2229,6 +2362,7 @@ def render_infographic_frames(
     out_prefix: str,
     my_line: str = "",
     my_start: int | None = None,
+    terms: dict | None = None,
 ) -> tuple[dict[tuple[int, bool], str], list[int]]:
     deck = expand_slide_deck(title, cards)
     n_sub = max(len(sub_chunks), 1)
@@ -2262,14 +2396,12 @@ def render_infographic_frames(
 
     def build(slide, is_open):
         global CURRENT_PHOTO
-        if isinstance(slide, tuple):
-            if slide[0] == "plain":
-                return _render_plain_cut(mode, scene_idx, category)
-            return _render_photo_cut(mode, scene_idx, category, deck[slide[1]], None)
-        if slide == "my" and CURRENT_PHOTO:
-            return _render_plain_cut(mode, scene_idx, category, "예를 들어, 이런 하루")
-        if isinstance(slide, int) and slide > 0 and CURRENT_PHOTO and deck[slide]["type"] == "twist":
-            return _render_word_cut(mode, scene_idx, category, deck[slide])
+        if CURRENT_PHOTO:
+            if slide == "my":
+                return _render_plain_cut(mode, scene_idx, category, "예를 들어, 이런 하루")
+            if slide == 0:
+                return _render_photo_cut(mode, scene_idx, category, {"title": deck[0]["title"]}, None)
+            return _render_clean_card(mode, scene_idx, category, deck[slide])
         if slide == "my":
             return _draw_my_card(mode, scene_idx, category, my_line, char_map[is_open][0])
         spec = deck[slide]
@@ -2310,25 +2442,6 @@ def render_infographic_frames(
         else:
             slide = 1 + min(n_cards - 1, int((sub_idx - opening_cut) * n_cards / remain_subs))
         slide_of_sub.append(slide)
-    # 영상 배경이면 같은 화면이 이어지지 않게: 큰 핵심어 -> 카드 -> 영상만 순으로 전환
-    if CURRENT_PHOTO:
-        plan = list(slide_of_sub)
-
-        def group(x):
-            return (deck[x]["type"], deck[x].get("title")) if isinstance(x, int) else x
-
-        i = 0
-        while i < len(plan):
-            j = i
-            while j < len(plan) and group(plan[j]) == group(plan[i]):
-                j += 1
-            if isinstance(plan[i], int) and plan[i] > 0 and j - i >= 2 and deck[plan[i]]["type"] != "twist":
-                slide_of_sub[i] = ("photo", plan[i])
-                if j - i >= 3:
-                    slide_of_sub[j - 1] = ("plain", 0)
-                    if j - i >= 5:
-                        slide_of_sub[i + 2] = ("plain", 0)
-            i = j
     for sub_idx, sub_text in enumerate(sub_chunks):
         slide = slide_of_sub[sub_idx]
         for is_open in (False, True):
@@ -2336,6 +2449,8 @@ def render_infographic_frames(
                 cache[(slide, is_open)] = build(slide, is_open)
             frame = cache[(slide, is_open)].copy()
             _draw_pill_subtitle(frame, sub_text, mode=mode)
+            if terms and sub_idx in terms:
+                _draw_term_banner(frame, terms[sub_idx], mode)
             if CURRENT_PHOTO and CURRENT_PHOTO.get("videos"):
                 out_path = f"{out_prefix}_f_{sub_idx}_{1 if is_open else 0}.png"
                 frame.save(out_path, format="PNG", compress_level=1)
@@ -2811,7 +2926,7 @@ def send_telegram_document(file_path: str, caption: str = ""):
 
 def save_script_txt(pkg: dict, out_path: str) -> str:
     lines = [
-        f"=== {TODAY_STR} {CHANNEL_NAME} 10분 인포그래픽 대본 (배속 {AUDIO_SPEED}x) ===",
+        f"=== {TODAY_STR} {CHANNEL_NAME} 11분 인포그래픽 대본 (배속 {AUDIO_SPEED}x) ===",
         f"롱폼 제목: {pkg['title']}",
         f"썸네일 ({pkg['thumbnail_theme']}): [{pkg['thumbnail_top']}] {pkg['thumbnail_line1']} / {pkg['thumbnail_line2']}",
         "",
@@ -2823,6 +2938,7 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
                 f"[장면 {i} - {sc['category']} / {sc['emotion']}] {sc['subtitle']}",
                 f"인포그래픽 카드 구성: opening -> {card_types}",
                 sc["narration"],
+                f"반전 한 줄: {sc['punchline']}",
                 f"이야기: {sc['my_line']}",
                 "",
             ]
@@ -2838,7 +2954,7 @@ def save_script_txt(pkg: dict, out_path: str) -> str:
 # 12. 메인 파이프라인
 # ============================================================
 def main():
-    print(f"=== [{TODAY_STR}] {CHANNEL_NAME} 10분 크림 인포그래픽 봇 실행 ({AUDIO_SPEED}배속) ===")
+    print(f"=== [{TODAY_STR}] {CHANNEL_NAME} 11분 인포그래픽 봇 실행 ({AUDIO_SPEED}배속) ===")
     resolve_korean_font_path()
     bgm_path = find_bgm_path()
     print(f"[BGM] {bgm_path if bgm_path else '없음 (음성만 출력)'}")
@@ -2852,6 +2968,7 @@ def main():
 
     global CURRENT_PHOTO
     long_mp4_parts = []
+    used_terms = set()
     credits, thumb_photo = [], None
     for idx, sc in enumerate(pkg["long_scenes"], start=1):
         print(f"[롱폼 장면 {idx}/{total_scenes}] {sc['category']} ({sc['emotion']}) - 카드 {len(sc['cards'])}장")
@@ -2859,13 +2976,9 @@ def main():
 
         enriched_cards = enrich_steps_with_illustrations(sc["cards"], sc["category"], prefix)
 
-        raw_mp3 = os.path.join(OUTPUT_DIR, f"long_{idx}_raw.mp3")
-        fast_wav = os.path.join(OUTPUT_DIR, f"long_{idx}_fast.wav")
-        full_text = f"{sc['narration']} {sc['my_line']}".strip()
-        synthesize_tts(full_text, raw_mp3)
-        speed_up_audio(raw_mp3, fast_wav, speed=AUDIO_SPEED)
+        fast_wav = synthesize_scene_audio(sc, prefix)
 
-        news_subs = split_subtitles(sc["narration"], max_chars=28)
+        news_subs = split_subtitles(sc["narration"], max_chars=28) + (split_subtitles(sc["punchline"], max_chars=28) if sc["punchline"] else [])
         sub_chunks = news_subs + (split_subtitles(sc["my_line"], max_chars=28) if sc["my_line"] else [])
         segments, audio_dur = compute_mouth_and_sub_segments(fast_wav, sub_chunks, chunk_ms=80)
 
@@ -2888,6 +3001,7 @@ def main():
             out_prefix=prefix,
             my_line=sc["my_line"],
             my_start=len(news_subs),
+            terms=find_terms(sub_chunks, used_terms),
         )
 
         scene_mp4 = f"{prefix}.mp4"
@@ -2928,6 +3042,7 @@ def main():
         out_prefix=sh_prefix,
         my_line=sh["my_line"],
         my_start=len(sh_news),
+        terms=find_terms(sh_subs, set(), limit=1),
     )
 
     sh_raw_mp4 = os.path.join(OUTPUT_DIR, f"shorts_raw_{DATE_TAG}.mp4")
