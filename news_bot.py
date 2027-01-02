@@ -1,10 +1,13 @@
+import array
 import html
 import io
 import json
 import math
 import os
+import random
 import re
 import subprocess
+import sys
 import time
 import wave
 import xml.etree.ElementTree as ET
@@ -42,6 +45,7 @@ OUTPUT_DIR = "output"
 ASSETS_DIR = "assets"
 ICONS_DIR = os.path.join(ASSETS_DIR, "icons")
 PHOTOS_DIR = os.path.join(ASSETS_DIR, "photos")
+SFX_DIR = os.path.join(ASSETS_DIR, "sfx")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(ASSETS_DIR, exist_ok=True)
 
@@ -50,10 +54,13 @@ CHANNEL_NAME = "핵심만팩트체크"
 PRIMARY_TEXT_MODEL = "gemini-3.8-flash"
 ELEVENLABS_MODEL = "eleven_flash_v2_5"
 
-# 차분한 단일 목소리 1.15배속 + 발랄한 어쿠스틱 BGM 자동 더킹
+# 차분한 단일 목소리 1.15배속 + 발랄한 어쿠스틱 BGM 자동 더킹 + 반전 무음 드롭
 AUDIO_SPEED = 1.15
 FPS = 24
 BGM_VOLUME = 0.038
+PUNCH_PAUSE_SEC = 0.48
+QUIZ_PAUSE_SEC = 1.5
+QUIZ_QUESTION_RE = re.compile(r"(?:O\s?일까|X\s?일까|오일까|엑스일까|틀릴까)[^.!?]*\?")
 
 CATEGORIES = ["경제", "IT", "국제", "정치", "사회", "연예"]
 
@@ -110,7 +117,7 @@ THUMB_THEMES = {
 
 THUMB_LAYOUTS = ("split_right", "quote_slash", "top_banner", "bottom_heavy")
 
-# 쉬운 경제·과학 교육 톤에 맞춘 썸네일 레고 블록
+# 쉬운 경제·과학 교육 + 반전 호기심 썸네일 레고 블록
 WINNING_HOOKS = {
     "질서붕괴·반전": [
         "판도가 바뀐 이유",
@@ -151,6 +158,7 @@ RESOLVED_FONT_PATH = None
 FONT_SEARCH_DONE = False
 FONT_CACHE: dict[tuple[str | None, int], ImageFont.FreeTypeFont] = {}
 DARK_BG_CACHE: dict[tuple[int, int, tuple | None], Image.Image] = {}
+SFX_CACHE: dict[str, array.array] = {}
 
 # 고정 용어 사전: (비유, 진짜 뜻). 화면 배너와 대본이 같은 설명을 사용
 GLOSSARY = {
@@ -179,9 +187,11 @@ GLOSSARY = {
     "추경": ("나라의 추가 가계부", "정해진 예산에 더 보태는 예산"),
     "국제유가": ("기름의 도매 가격표", "원유를 사고파는 값"),
 }
-JOKE_BLOCK = re.compile(r"사망|숨[진졌]|전쟁|공습|참사|사고|화재|범죄|살해|피해|해고|실직|희생|재난|파산|빚")
+JOKE_BLOCK = re.compile(
+    r"사망|숨[진졌]|전쟁|공습|참사|(?:교통|안전|폭발|추락|충돌|인명)\s?사고|사고(?:로|가\s?(?:발생|났|나))|화재|범죄|살해|피해|해고|실직|희생|재난|파산|빚"
+)
 
-# Pixabay 영상 / 위키미디어 커먼즈 사진 설정 (백업 API 없음, Pixabay 단독)
+# Pixabay 영상 / 위키미디어 커먼즈 사진 설정 (구간별 동적 화면 템포)
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 PHOTO_UA = {"User-Agent": "FactCheckNewsBot/1.0 (personal YouTube news bot)"}
 CURRENT_PHOTO = None
@@ -202,8 +212,10 @@ PEOPLE_TAGS = {
     "3d", "animation", "cartoon", "character", "avatar",
     "woman", "man", "girl", "boy", "face", "portrait", "model", "child", "people",
 }
-MAX_CLIPS = 5          # 장면당 Pixabay 배경 영상 수
-CLIP_SECONDS = 8.0     # 잦은 전환은 어지러워서 8초 간격
+MAX_CLIPS = 5
+HOOK_CLIP_SECONDS = 4.5     # 초반 20초는 본론보다 조금 빠르게
+SHORTS_CLIP_SECONDS = 3.0   # 쇼츠 초고속 템포
+CLIP_SECONDS = 7.5          # 짧으면 같은 영상이 반복되고 어지러움
 
 
 def get_env(name: str, required: bool = True) -> str:
@@ -409,7 +421,6 @@ def split_subtitles(text: str, max_chars: int = 16) -> list[str]:
                 if cur:
                     chunks.append(cur)
 
-    # 너무 짧은 1~2글자 꼬리는 직전 자막과 자연스럽게 병합
     merged: list[str] = []
     for ch in chunks:
         if merged and len(re.sub(r"\s+", "", ch)) <= 2 and len(merged[-1]) + len(ch) + 1 <= max_chars + 4:
@@ -470,7 +481,8 @@ def find_terms(sub_chunks: list[str], used: set, limit: int = 2) -> dict:
     found, count = {}, 0
     for i, chunk in enumerate(sub_chunks):
         for term in GLOSSARY:
-            if term in chunk and term not in used and count < limit and i not in found:
+            pattern = rf"(?<![가-힣]){term}" if term in ("이자", "물가") else re.escape(term)
+            if re.search(pattern, chunk) and term not in used and count < limit and i not in found:
                 used.add(term)
                 if term in ("기준금리", "콜금리"):
                     used.add("금리")
@@ -600,7 +612,7 @@ def fetch_market_data() -> str:
             resp.raise_for_status()
             r = resp.json()["chart"]["result"][0]
             rows = [(t, c) for t, c in zip(r["timestamp"], r["indicators"]["quote"][0]["close"]) if c]
-            if rows and time.time() < rows[-1][0] + 6.6 * 3600:  # 장이 안 끝난 값은 '마감'이 아님
+            if rows and time.time() < rows[-1][0] + 6.6 * 3600:
                 rows = rows[:-1]
             if len(rows) < 2:
                 raise ValueError("비교할 마감 행 부족")
@@ -824,7 +836,7 @@ def pick_local_illustration(item_text: str, category: str) -> str | None:
 
 
 # ============================================================
-# 6. 대본 + 단일 목소리 1인칭 대화체 5단계 + 썸네일 3종 + 투표 생성
+# 6. 대본 생성 (루틴 파괴 4종 전개 + 건조한 반전 유머 + 썸네일 3종)
 # ============================================================
 def _fallback_cards(category: str, subtitle: str, narration: str, min_cards: int = 3) -> list[dict]:
     sents = split_subtitles(narration, max_chars=24)
@@ -843,9 +855,9 @@ def _fallback_cards(category: str, subtitle: str, narration: str, min_cards: int
         {
             "type": "compare",
             "title": "겉보기 vs 실제 체감",
-            "left_label": "헤드라인",
+            "left_label": "기사 표현",
             "left_text": subtitle[:22],
-            "right_label": "체감 포인트",
+            "right_label": "현실 번역",
             "right_text": p2[:22],
             "symbol": "≠",
         },
@@ -872,9 +884,9 @@ def _normalize_cards(raw_cards, category: str, subtitle: str, narration: str, mi
                     valid.append({"type": "steps", "title": title, "items": items})
             elif ctype == "compare":
                 title = str(c.get("title") or "한눈에 비교").strip()[:28]
-                ll = str(c.get("left_label") or "기존").strip()[:14]
+                ll = str(c.get("left_label") or "기사 표현").strip()[:14]
                 lt = str(c.get("left_text") or "").strip()[:28]
-                rl = str(c.get("right_label") or "현실").strip()[:14]
+                rl = str(c.get("right_label") or "현실 번역").strip()[:14]
                 rt = str(c.get("right_text") or "").strip()[:28]
                 sym = str(c.get("symbol") or "VS").strip()
                 if sym not in ("VS", "≠"):
@@ -901,7 +913,6 @@ def _format_winning_hooks_for_prompt() -> str:
 
 
 def _clean_narration(raw_narration, raw_lines=None) -> str:
-    """단일 화자 대본 정제 (혹시 lines 배열로 반환돼도 안전하게 텍스트만 합침)"""
     text = str(raw_narration or "").strip()
     if not text and isinstance(raw_lines, list):
         parts = []
@@ -914,6 +925,13 @@ def _clean_narration(raw_narration, raw_lines=None) -> str:
     text = re.sub(r"[*_#`]+", "", text)
     text = re.sub(r"(?:^|\s)(?:아빠|아이)\s*:\s*", " ", text)
     return " ".join(text.split()).strip()
+
+
+def _clean_punchline(raw_punch, narration: str, limit: int = 56) -> str:
+    if JOKE_BLOCK.search(narration):
+        return ""
+    punch = re.sub(r"[*_#`!?…]+|\.{2,}", "", str(raw_punch or "")).strip().rstrip(".")
+    return (punch + ".") if punch and len(punch) <= limit else ""
 
 
 def generate_story_package(
@@ -935,14 +953,21 @@ def generate_story_package(
     now_kst = datetime.now(KST)
     rot_idx = (now_kst.timetuple().tm_yday + now_kst.hour // 12) % 4
     TITLE_ROTATION = [
-        ("아이 질문형", "아이의 눈높이 질문으로 호기심을 열고 쉬운 해설을 약속 (앞 15자에 고유명사 포함)", "영문 글로벌 경제·월가·빅테크 이슈 1순위", "money"),
+        ("아이 질문형", "아이의 눈높이 질문으로 호기심을 열고 반전 원리를 약속 (앞 15자에 고유명사 포함)", "영문 글로벌 경제·월가·빅테크 이슈 1순위", "money"),
         ("비유·원리형", "복잡한 경제·기술 뉴스를 눈앞에 그려지는 사물 비유 1개로 연결 (앞 15자에 고유명사 포함)", "IT·반도체·AI·기업 경쟁 이슈 1순위", "tech"),
-        ("어른도 헷갈리는 개념형", "어른도 막상 설명하려면 막히는 핵심 개념을 초등 눈높이로 쉽게 정리 (앞 15자에 고유명사 포함)", "국제·무역·환율·금리 이슈 1순위", "global"),
-        ("우리 집 연결형", "오늘의 큰 뉴스가 우리 집 생활비·장바구니·대출 이자에 닿는 흐름 부각 (앞 15자에 고유명사 포함)", "생활 물가·부동산·세금·가계 이슈 1순위", "crisis"),
+        ("어른도 헷갈리는 개념형", "어른도 막상 설명하려면 막히는 핵심 개념을 현실 번역으로 쉽게 정리 (앞 15자에 고유명사 포함)", "국제·무역·환율·금리 이슈 1순위", "global"),
+        ("우리 집 연결형", "오늘의 큰 뉴스가 우리 집 생활비·장바구니·대출 이자에 닿는 반전 부각 (앞 15자에 고유명사 포함)", "생활 물가·부동산·세금·가계 이슈 1순위", "crisis"),
     ]
     picked_pattern, picked_guide, picked_focus, default_thumb_theme = TITLE_ROTATION[rot_idx]
 
-    prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 어른도 아이 시선으로 쉽게 배우고, 들은 그대로 아이에게 설명해 줄 수 있게 풀어주는 경제·과학 교육 채널 '{CHANNEL_NAME}' 작가입니다.
+    signal_pool = [
+        "잠깐, 이상하지 않아?", "쉽게 번역하면 이 뜻이야.", "근데 진짜 핵심은 따로 있어.", "여기서 반전이 하나 있어.",
+        "솔직히 나도 여기서 멈칫했어.", "이걸 장바구니로 바꿔 볼게.", "숫자는 잠깐 잊어도 돼.", "자, 여기만 기억하면 돼.",
+        "말이 어렵지, 구조는 간단해.", "그럼 우리 집엔 뭐가 달라질까?",
+    ]
+    signals = " / ".join(random.Random(DATE_TAG).sample(signal_pool, 3))
+
+    prompt = f"""당신은 오늘({TODAY_STR}) 뉴스를 어른은 피식 웃으며 귀에 쏙쏙 꽂히게 듣고, 들은 그대로 아이에게도 쉽게 설명해 줄 수 있게 풀어주는 경제·과학 스토리텔링 채널 '{CHANNEL_NAME}' 작가입니다.
 아래 수집된 뉴스(총 {total_articles}건, **기사 본문이 아닌 헤드라인만 제공됨**)를 바탕으로 JSON을 작성하세요.
 
 [오늘 수집된 뉴스 (총 {total_articles}건)]
@@ -959,42 +984,47 @@ def generate_story_package(
 
 [절대 철칙 — 헤드라인 한계 준수 & 환각 차단 (최우선)]
 - 제공된 자료는 **기사 본문이 없는 헤드라인뿐**입니다.
-- **헤드라인에 직접 적히지 않은 인물·기업의 속마음, 동기, 협상 배경(예: "자존심 강한 ~가 먼저 고개를 숙인 이유는", "~없이는 불가능함을 인정했기 때문"), 없는 퍼센트(%), 없는 금액·통계를 절대 지어내지 마세요.**
-- 헤드라인에 이유가 적혀 있지 않으면 **"구체적인 배경은 헤드라인만으로 아직 확인되지 않았지만, 전한 사실은 ~야"**처럼 사실 범위 안에서만 설명하고, 대신 시청자가 확인할 체크포인트로 연결하세요.
+- **헤드라인에 직접 적히지 않은 인물·기업의 속마음, 동기, 협상 배경, 없는 퍼센트(%), 없는 금액·통계를 절대 지어내지 마세요.**
+- 헤드라인에 이유가 적혀 있지 않으면 **"구체적인 속사정은 헤드라인만으로 아직 확인되지 않았지만, 전한 사실은 ~야"**처럼 사실 범위 안에서만 설명하고, 시청자가 확인할 체크포인트로 연결하세요.
 - `[주목 인물·기업]` 헤드라인은 좋은 소재지만 주식과 옵션(콜·풋)을 구분하고, 따라 사거나 팔라고 하지 마세요.
 - 큰따옴표 발언은 헤드라인에 실제 적힌 발언(영문은 뜻 그대로 번역)에만 쓰세요.
 
-[진행 방식 — 차분한 단일 화자의 1인칭 대화체 + 5단계 사고 교육 (필수)]
-- 화자는 **한 사람**(40대 두 아이 아빠, 대출 이자와 생활비를 신경 쓰는 차분하고 다정한 어른)뿐입니다. **별도 아이 화자나 `아빠:`/`아이:` 표시를 절대 넣지 마세요.**
-- 대신 식탁 앞에서 아이에게 조곤조곤 말을 건네듯, **질문을 먼저 던지고 스스로 되물어 주며 설명하는 1인칭 대화체 반말**(`~해 본 적 있어?`, `잠깐 생각해 볼까`, `~인 거야`, `~했대`)로 풀어주세요.
-- **핵심 설명 공식 (`질문 → 생각 → 이유 → 원리 → 개념`):**
-  1. **질문:** 아이가 일상이나 뉴스에서 궁금해할 질문으로 시작 ("만약 친구가 오늘 만 원이 부족해서 하루만 빌려달라고 하면 어떨까?")
-  2. **생각:** 개념 이름을 꺼내기 전에 먼저 떠올려 보게 만들기 ("내가 그 돈을 갖고 있었으면 사고 싶은 걸 바로 살 수 있었는데, 빌려주면 하루 동안 그걸 포기해야 하잖아.")
-  3. **이유:** 그래서 왜 그런 규칙·가격·기술이 필요한지 납득시키기
-  4. **원리:** 눈앞에 그려지는 사물 비유 1개로 작동 방식 설명하기 (반도체는 "일개미" 비유: 아주 작은 칩 위에 일개미가 일할 방을 얼마나 빼곡하고 높게 짓느냐의 경쟁 / 메모리 반도체는 기억 창고 / 시스템 반도체는 계산 사무실 / HBM은 창고를 위로 쌓은 아파트. 회사 설명은 "주로", "강점"처럼 쓰고 "~만 한다"고 단정 금지)
-  5. **개념:** 맨 마지막에 진짜 용어 이름을 붙이고, 이자(더 주는 돈)와 금리(비율), 콜옵션(살 권리)과 의무 같은 경계를 1줄로 정확히 구분하기
-- 비유는 비유라고 말하고, **비유 속 가상 수량은 아라비아 숫자(100, 1000, 1만 원) 대신 한글 수사(열 마리, 백 마리, 천 마리, 만 원, 백 원)**로 써서 실제 기사 통계와 섞이지 않게 하세요.
-- 본인이 직접 겪은 사건, 우리 집 금액, 투자 성과를 지어내지 마세요. 마지막 `issue`에서는 `"예를 들어"`로 시작하는 가상 생활 장면을 넣고, 맨 끝에 **아이에게 딱 한 문장** 정리를 담아 주세요.
-- O/X 퀴즈는 화자가 문제를 내고 `"잠깐, 오일까 엑스일까?"`처럼 숨을 고른 뒤 근거와 함께 정답을 알려주세요.
+[지루한 교과서 루틴 파괴 — 귀에 꽂히는 1인칭 대화체 & 건조한 반전 유머 (핵심)]
+- 화자는 **한 사람**(40대 두 아이 아빠, 대출 이자와 장바구니 물가에 예민한 유쾌하고 차분한 어른)뿐입니다. **화자 표시(`아빠:`/`아이:`) 금지.**
+- **절대 금지:** "오늘은 ~을 차근차근 알아볼게", "만약 친구가 돈을 빌려달라고 하면..." 같은 똑같은 교과서 도입을 매 장면 반복하지 마세요!
+- 대신 **장면마다 전혀 다른 전개 방식**으로 귀를 깨우세요:
+  1. **장면 1 (`issue`, 착각 깨기·모순 찌르기):** 어른들이 흔히 틀리는 착각이나 뉴스와 내 통장의 기묘한 온도차를 첫 문장에 툭 던지고 시작 → 짧은 반문 → 직관적 사물 비유 1방 → 확인 기준
+  2. **장면 2 (`issue`, 뉴스·기업 말 현실 번역):** 기사 속 거창하고 포장된 표현을 일상 언어로 까발리듯 번역하며 웃음 포인트 투하 → 눈앞에 그려지는 사물 비유(반도체는 일개미 도시, HBM은 창고 아파트, 콜옵션은 살 권리 쿠폰 등) → O/X 반전 퀴즈 1개 → 확인 기준 (퀴즈 질문은 반드시 "O일까, X일까?"로 끝내고 바로 다음 문장부터 정답 해설)
+  3. **장면 3 (`issue`, 있으면 상식 뒤집기):** 엉뚱하지만 정확한 생활 비유나 그 기사에만 맞는 새 문장의 호기심 훅으로 시작 → 팩트 정리 → 확인 기준
+  4. **환기 코너 (`brief`, 480~720자, 초고속 현실 번역 3연타):** 지루한 뉴스 나열 금지! 다른 분야 3가지 소식을 각각 **"무슨 소식 → 현실 한 줄 번역 → 건조한 코멘트"** 빠른 템포로 치고 빠지기
+  5. **마지막 장면 (`issue`, 생활 직결 + 사이다 결론):** `"예를 들어"`로 시작하는 가상 생활 장면 + O/X 반전 퀴즈 1개 + 오늘 바로 확인할 기준 3가지 + **아이에게 딱 한 문장** + 엔딩 꼬리 없이 뚝 끊기
+- **건조한 반전 유머(Anti-Humor) 4대 공식 (억지 아재개그·유행어·느낌표 남발 금지):**
+  - ① **기업·뉴스 말 현실 번역** *(말투 예시: "기사엔 전략적 가격 현실화라고 적혀 있는데, 마트 계산대에서는 그냥 가격을 올렸다는 뜻이야.")*
+  - ② **거창한 뉴스 → 소박한 내 일상 직결** *(말투 예시: "글로벌 공급망이 흔들린다는 거창한 말 같지만, 결국 이번 달 장바구니 볼 때 한숨 한 번 더 나오는 이야기야.")*
+  - ③ **사물 비유 살짝 비틀기** *(눈앞에 그려지는 사물 비유를 던진 뒤 허무한 현실 팩트 한 줄)*
+  - ④ **기대치 올렸다가 평서문 마침표로 뚝 떨어뜨리기** *(말투 예시: "전문가들은 복합적 변수를 지켜봐야 한다고 말해. 쉽게 말하면 전문가도 내일 일은 모른다는 뜻이지.")*
+  - *(위 괄호 예시는 말투 참고용이며, 오늘 기사에 없는 사실로 복사 금지!)*
+- **귀에 쏙쏙 들어오는 리듬:** 3~4줄짜리 만연체 금지! 짧은 문장(10~22자)과 중간 문장을 교차하고, 중간중간 환기 신호를 넣어 30초마다 집중력을 되살리세요. 오늘의 말투 참고: {signals}. 같은 신호 문장은 영상에서 한 번만 쓰세요.
+- **비유 & 경계 규칙:** 비유 속 가상 수량은 아라비아 숫자 대신 한글 수사(열 마리, 백 마리, 천 마리, 만 원, 백 원)로 쓰고, 이자(더 주는 돈)와 금리(비율), 옵션(권리)과 의무 같은 개념 경계를 1줄로 정확히 짚어주세요. 본인이 직접 겪은 사건·우리 집 금액·투자 성과 지어내기 금지.
 
 [확인 가능한 문장만 — 실수 방지]
 - "누가 / 누구의 것을 / 누구에게서 / 샀는지·빌렸는지"를 헤드라인 그대로 쓰세요. 남의 제품을 사는 것을 "자체" 제품이라고 하지 마세요.
 - 보도·관계자발 소식은 "~라는 보도가 나왔어"로 말하고 확정처럼 말하지 마세요.
-- 어떤 대상에 대한 전망과 실제 매매를 섞지 마세요.
-- 시세 데이터의 [주의] 문장을 반드시 지키세요.
+- 어떤 대상에 대한 전망과 실제 매매를 섞지 마세요. 시세 데이터의 [주의] 문장을 반드시 지키세요.
 
-[영상 구조 — 훅 0~20초 → 5단계 본론 → 환기(`brief`) → 최종 보상(결론)]
+[영상 구조 & 펀치라인(`punchline`) 규칙]
 1. **전용 `hook` (0~20초, `narration` 공백 포함 125~180자):**
-  - 첫 문장: **제목(`title`)의 핵심 명사·사건 약속을 그대로 이어받는 호기심 질문**으로 시작 (인사·채널명·"오늘은 ~알아볼게" 금지).
-  - 중간: 왜 어른도 헷갈리고 중요한지 + **"오늘 국내외 기사 {total_articles}건과 주요 시장 4종 마감 흐름을 대조했어"**처럼 실제 분석 노력 언급.
-  - 끝: 마지막 결론에서 공개할 **핵심 체크 기준 3가지와 아이에게 들려줄 딱 한 문장**을 예고하고 본론으로 넘어가세요.
+  - 첫 문장: **제목(`title`)의 핵심 명사·사건 약속을 그대로 이어받되, 모순이나 헛웃음 나는 질문으로 0.1초 만에 귀를 잡기** (인사·채널명·"오늘은 ~알아볼게" 금지).
+  - 중간: **"오늘 국내외 기사 {total_articles}건과 주요 시장 4종 마감 흐름을 대조했어"**처럼 실제 분석 노력 언급.
+  - 끝: 마지막 결론에서 공개할 **확인 기준 3가지와 아이에게 들려줄 딱 한 문장**을 예고하고 바로 본론으로 치고 들어가세요.
 2. **`long_scenes` 배열 구성 (반드시 `issue` 3~4개 + `brief` 1개, 총 4~5개):**
-  - **순서:** `issue`(앞부분 2~3개: 무슨 일 → 확인된 이유/배경 + 5단계 비유) → **`brief` 1개(가벼운 다른 분야 한눈 정리로 사이드 브레이크·환기)** → **마지막 `issue` 1개(맨 끝 배치! `"예를 들어"` 우리 집 영향 + O/X 퀴즈 + 처음 질문의 정리 + 실전 확인 기준 3가지 + "아이에게 딱 한 문장" + 힘 있고 깔끔한 한 문장 하이 노트!)**
-  - `issue` 1번~중간 `issue`에는 '반대로', '그런데' 같은 대비를 넣고, 끝 문장은 다음 장면이 궁금해지는 질문으로 넘기세요.
-  - `issue` 2번과 마지막 `issue` 안에 각각 **O/X 퀴즈 1개**를 넣고, 곧바로 근거와 함께 정답을 알려주세요.
+  - **분량(`narration`, 공백 포함):** `issue` 각 **900~1,120자**, `brief` **480~720자**.
+  - **카드:** `issue`는 4개(`steps` 1개 이상 + `compare` 또는 `twist` 1개 + `check` 1개 포함). `brief`는 `steps` 2개(각 3항목, `"분야: 현실 한 줄"` 형식).
+  - **`punchline` (무음 드롭 + 풀스크린 임팩트 컷 전용 — 매우 중요!):**
+    - 영상 전체에서 **딱 2개**만, 전쟁·사고·사망·범죄·해고·빚 소재가 아닌 `issue` 장면 중 가장 잘 어울리는 2곳에 작성하고 나머지는 빈 문자열로 두세요.
+    - 이 문장이 나올 때 **배경음악이 0.48초간 뚝 끊기고 화면이 풀스크린 임팩트 컷으로 바뀝니다.**
+    - 느낌표(!)·물음표(?)·새 숫자·새 사실 없이, 방금 다룬 뉴스의 허를 찌르거나 현실로 번역해 **평서문 마침표로 무표정하게 끝내는 20~52자 한 문장**으로 쓰세요. `narration`에는 중복해서 넣지 마세요.
   - 마지막 `issue` 끝에는 **"여기까지야", "내일 또 보자", "구독과 좋아요", "감사합니다", "마무리할게"** 같은 엔딩 꼬리를 절대 넣지 마세요.
-  - **분량(`narration`, 공백 포함):** `issue` 각 **1,000~1,180자**, `brief` **580~820자**.
-  - **카드:** `issue`는 4개(`steps` 1개 이상 + `check` 1개 포함). `brief`는 `steps` 2개(각 3항목, `"분야: 핵심"` 형식).
 
 [실전 해결책·확인 기준 규칙 — 필수]
 - **"지켜봐야 해", "걱정돼", "잘 풀렸으면 좋겠어", "꼼꼼히 따져봐야 해"** 같은 막연한 감상·원론으로 끝내지 마세요.
@@ -1002,24 +1032,18 @@ def generate_story_package(
 
 [15~20초 초압축 쇼츠 (`shorts`)]
 - category는 "경제", 롱폼 메인 기사와 **완전히 다른** 강력한 기사 1개 선택.
-- 쇼츠 `title`은 25자 이내 **질문 + 초압축 설명** 느낌으로 작성 (예: `콜금리가 뭐야? 15초 쉬운 설명`).
-- `narration`은 **120~160자(공백 포함)**로 극단 압축! 구성: `제목과 일치하는 첫 문장 질문/사실 → 1줄 비유 + 확인된 배경 → 오늘 확인할 기준 1가지` 후 뚝 끊기.
+- 쇼츠 `title`은 25자 이내 **질문 + 호기심** 느낌으로 작성.
+- `narration` **105~145자** + `punchline` **18~38자**(무음 드롭 + 임팩트 컷 마무리, 합계 125~180자)! 구성: `제목과 일치하는 반전 질문 → 1줄 현실 번역·비유 + 확인 기준 1가지` → `무음 드롭 반전 펀치라인`으로 뚝 끊기.
 - 카드 **2개**(`twist` 또는 `stat` 1개 + `check` 1개). 지수 숫자·소수점·'댓글 링크' 금지.
 
 [제목 & 설명글 & 레고 조립 썸네일 3종 규칙]
 - 오늘 지정 패턴: {picked_pattern} ({picked_guide})
 - 오늘 1순위 메인 소재: {picked_focus}
 - 금지 상투어: "내 지갑 비상사태", "비상사태", "내 지갑 운명", "총정리", "긴급 점검", "충격", "코스피는 올랐는데", "주가는 올랐는데", "내 통장만", "내 계좌 왜 이래", "금리는 그대로인데 내 대출 이자가 오른 이유"
-- `title` (28자 이내): 앞 15자 안에 구체적 고유명사 + 쉬운 해설·호기심이 느껴지는 사건/원리.
-- `description`: 해시태그나 채널 소개 없이 오늘 다룬 핵심 사실과 비유만 2~3문장으로 담백하게 요약 (채널 소개와 한 문장·질문·해시태그는 프로그램이 자동 조립).
+- `title` (28자 이내): 앞 15자 안에 구체적 고유명사 + 쉬운 해설·반전 호기심이 느껴지는 제목.
+- `description`: 해시태그나 채널 소개 없이 오늘 다룬 핵심 사실과 비유만 2~3문장으로 담백하게 요약.
 - `key_concepts`: 오늘 영상에서 비유로 풀어낸 핵심 용어 2~3개를 `"용어: 한 줄 비유"` 형식으로 배열 작성.
-- **썸네일 A/B/C안:** 제목 전체를 복붙하지 말고 고유명사 1개 정도만 공유해 기대를 맞춘 뒤, `top`(2~6자 핵심 대상) + `line1`(사건·원리 액기스 5~9자) + `line2`(`WINNING_HOOKS` 중 어울리는 레고 블록 5~10자)로 조립하세요. A/B/C는 서로 다른 심리 스위치 선택.
-
-[말투 · 용어 · 웃음(`punchline`) · 지수 규칙]
-- 말투: 차분하고 다정한 **1인칭 대화체 반말**. 과장된 감탄사(!) 연발·말줄임표 남발·무대지시·괄호지문·마크다운 기호(*, #) 금지. TTS 억양이 튀지 않도록 문장을 담백하고 리듬감 있게 끊어 쓰세요.
-- 지수·환율의 정확한 숫자와 소수점(%)은 쓰지 말고 [시세 데이터]의 방향만 말하세요. 큰 금액은 "약 230조 원"처럼 풀어서 쓰세요.
-- 용어: 장면당 새 용어 2개까지, 처음 나올 때 `비유 → 진짜 뜻 → 우리 집 예시`. [용어 사전]에 있는 비유 그대로 사용.
-- `punchline`: 감탄사·느낌표·물음표·새 사실·숫자 없이 **거창한 말 → 소박한 현실 한 줄**의 건조한 반전(45자 이내, 마침표로 끝). 영상 전체 최대 2개, 나머지 장면 빈 문자열. 전쟁·사고·사망·범죄·해고·빚 소재 장면 금지. `narration`에 포함하지 말 것.
+- **썸네일 A/B/C안:** 제목 전체를 복붙하지 말고 고유명사 1개 정도만 공유해 기대를 맞춘 뒤, `top`(2~6자) + `line1`(5~9자) + `line2`(`WINNING_HOOKS` 레고 블록 5~10자)로 조립. A/B/C는 서로 다른 심리 스위치 선택.
 
 [배경 검색어 & 3색 자막 강조 키워드]
 - `hook`, 각 `long_scenes`, `shorts` 모두 포함:
@@ -1035,7 +1059,7 @@ def generate_story_package(
 
 [반드시 아래 JSON 스키마로만 응답]
 {{
-  "title": "앞 15자에 고유명사가 들어간 28자 이내 교육·호기심형 제목",
+  "title": "앞 15자에 고유명사가 들어간 28자 이내 교육·반전 호기심형 제목",
   "description": "오늘 다룬 핵심 사실과 비유 2~3문장 요약 (해시태그·채널소개 제외)",
   "key_concepts": ["용어1: 한 줄 비유", "용어2: 한 줄 비유"],
   "tags": ["핵심만팩트체크", "어린이경제", "초등경제", "쉬운경제", "경제기초", "생활경제"],
@@ -1055,7 +1079,7 @@ def generate_story_package(
     "options": ["선택지 1", "선택지 2", "선택지 3", "선택지 4"]
   }},
   "hook": {{
-    "narration": "125~180자: 제목 핵심 명사 질문 -> 기사 {total_articles}건·시장 4종 대조 -> 결론 체크 기준·한 문장 예고",
+    "narration": "125~180자: 제목 핵심 명사 모순·반전 질문 -> 기사 {total_articles}건·시장 4종 대조 -> 결론 체크 기준·한 문장 예고",
     "photo_subject": "",
     "photo_query": "financial district night",
     "highlight_words": ["키워드1", "키워드2"],
@@ -1065,17 +1089,17 @@ def generate_story_package(
     {{
       "role": "issue",
       "category": "경제",
-      "punchline": "",
+      "punchline": "BGM 무음 드롭 + 풀스크린 임팩트 컷용 건조한 반전 한 문장 (20~52자, 마침표 끝)",
       "subtitle": "오프닝 핵심 제목 (22자 이내)",
       "photo_subject": "",
       "photo_query": "stock chart dark",
       "highlight_words": ["핵심단어1", "핵심단어2"],
       "warn_words": ["경고단어1"],
-      "narration": "1,000~1,180자 단일 화자 1인칭 대화체 (질문->생각->이유->원리->개념, 헤드라인 사실 범위 엄수)",
+      "narration": "900~1,120자 루틴 파괴 1인칭 대화체 (짧은 호흡, 현실 번역, 사물 비유, 확인 기준, 헤드라인 사실 범위 엄수)",
       "cards": [
         {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
         {{"type": "steps", "title": "...", "items": ["...", "...", "..."]}},
-        {{"type": "compare", "title": "...", "left_label": "...", "left_text": "...", "right_label": "...", "right_text": "...", "symbol": "≠"}},
+        {{"type": "compare", "title": "기사 표현 vs 현실 번역", "left_label": "기사 표현", "left_text": "...", "right_label": "현실 번역", "right_text": "...", "symbol": "≠"}},
         {{"type": "check", "title": "오늘 확인할 기준", "items": ["...", "...", "..."]}}
       ]
     }}
@@ -1089,7 +1113,8 @@ def generate_story_package(
     "photo_query": "semiconductor wafer",
     "highlight_words": ["핵심단어1", "핵심단어2"],
     "warn_words": ["경고단어1"],
-    "narration": "120~160자 단일 화자 초압축 설명 (헤드라인 사실 범위 엄수)",
+    "narration": "105~145자 단일 화자 초압축 설명 (헤드라인 사실 범위 엄수)",
+    "punchline": "18~38자 무음 드롭 반전 한 문장 (마침표 끝)",
     "cards": [
       {{"type": "twist", "top_text": "...", "bottom_text": "..."}},
       {{"type": "check", "title": "지금 확인할 기준", "items": ["...", "..."]}}
@@ -1102,7 +1127,7 @@ def generate_story_package(
 
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
-        temperature=0.78,
+        temperature=0.82,
     )
     response = generate_content_with_fallback(
         model=PRIMARY_TEXT_MODEL,
@@ -1125,16 +1150,14 @@ def generate_story_package(
         subtitle = str(sc.get("subtitle") or f"{cat} 주요 소식 핵심").strip()
         cards = _normalize_cards(sc.get("cards"), cat, subtitle, narration, min_cards=2 if role == "brief" else 3)
 
-        punch = re.sub(r"[*_#`!?…]+|\.{2,}", "", str(sc.get("punchline") or "")).strip().rstrip(".")[:60]
         jokes = sum(1 for x in normalized_scenes if x["punchline"])
-        if role == "brief" or jokes >= 2 or JOKE_BLOCK.search(narration):
-            punch = ""
+        punch = "" if (role == "brief" or jokes >= 2) else _clean_punchline(sc.get("punchline"), narration)
 
         normalized_scenes.append(
             {
                 "role": role,
                 "category": cat,
-                "punchline": punch + "." if punch else "",
+                "punchline": punch,
                 "subtitle": subtitle,
                 "photo_subject": str(sc.get("photo_subject") or "").strip()[:60],
                 "photo_query": str(sc.get("photo_query") or "").strip()[:60],
@@ -1148,7 +1171,7 @@ def generate_story_package(
     if not normalized_scenes:
         raise RuntimeError("유효한 long_scenes 낭독 대사가 없습니다.")
 
-    # 배치 고정: 앞 issue들 -> brief(환기/사이드 브레이크) -> 마지막 issue(Big Payoff)
+    # 배치 고정: 앞 issue들 -> brief(초고속 현실 번역 3연타) -> 마지막 issue(사이다 결론)
     issues_list = [s for s in normalized_scenes if s["role"] == "issue"]
     briefs_list = [s for s in normalized_scenes if s["role"] == "brief"]
     if len(issues_list) >= 2 and briefs_list:
@@ -1179,7 +1202,8 @@ def generate_story_package(
     }
 
     shorts = pkg.get("shorts") or {}
-    sh_narration = _clean_narration(shorts.get("narration"), shorts.get("lines")) or normalized_scenes[0]["narration"][:145]
+    sh_narration = _clean_narration(shorts.get("narration"), shorts.get("lines")) or normalized_scenes[0]["narration"][:140]
+    sh_punch = _clean_punchline(shorts.get("punchline"), sh_narration, limit=42)
     sh_hook = str(shorts.get("hook_text") or "다들 놓친 핵심 원리").strip()
     sh_cards = _normalize_cards(shorts.get("cards"), "경제", sh_hook, sh_narration, min_cards=2)[:2]
 
@@ -1227,7 +1251,6 @@ def generate_story_package(
         if str(c).strip()
     ][:4]
 
-    # 썸네일에는 따옴표를 쓰지 않음 (확인 안 된 문구가 실제 발언처럼 보이는 것 방지)
     unquote = lambda t: re.sub(r'["“”]', "", t).strip()
     t_top, t_line1, t_line2 = unquote(t_top), unquote(t_line1), unquote(t_line2)
     for alt in thumb_alts:
@@ -1264,6 +1287,7 @@ def generate_story_package(
             "highlight_words": [str(w).strip() for w in (shorts.get("highlight_words") or []) if str(w).strip()][:5],
             "warn_words": [str(w).strip() for w in (shorts.get("warn_words") or []) if str(w).strip()][:4],
             "narration": sh_narration,
+            "punchline": sh_punch,
             "cards": sh_cards,
         },
     }
@@ -1272,9 +1296,9 @@ def generate_story_package(
 # ============================================================
 # 6-2. 자동 검사 (숫자 오탐 수정 · 환각 차단 · 훅/엔딩 · 웹 검증)
 # ============================================================
-LENGTH_RANGE = {"issue": (950, 1250), "brief": (520, 960)}
+LENGTH_RANGE = {"issue": (850, 1220), "brief": (450, 860)}
 HOOK_LENGTH_RANGE = (90, 220)
-SHORTS_LENGTH_RANGE = (95, 200)
+SHORTS_LENGTH_RANGE = (95, 215)
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 METAPHOR_UNITS = ("마리", "칸", "층", "조각", "개미")
 METAPHOR_ROUNDS = {10, 20, 50, 100, 200, 500, 1000, 10000}
@@ -1351,7 +1375,6 @@ def _split_sentences_for_web(text: str) -> list[str]:
 
 
 def _script_texts_for_web(pkg: dict) -> str:
-    """웹 검증이 문장 단위로 정확한 sentence를 뽑도록 1문장씩 포맷"""
     rows = [
         f"[제목] {pkg['title']}",
         f"[설명] {pkg['description']}",
@@ -1368,11 +1391,23 @@ def _script_texts_for_web(pkg: dict) -> str:
     rows.append(f"[쇼츠 제목] {pkg['shorts']['title']}")
     for s in _split_sentences_for_web(pkg["shorts"]["narration"]):
         rows.append(f"[쇼츠] {s}")
+    if pkg["shorts"].get("punchline"):
+        rows.append(f"[쇼츠 반전] {pkg['shorts']['punchline']}")
+    for sc in [*pkg["long_scenes"], pkg["shorts"]]:
+        for c in sc.get("cards") or []:
+            for k, v in c.items():
+                if k not in ("type", "symbol"):
+                    rows.extend(f"[화면 카드] {x}" for x in (v if isinstance(v, list) else [v]) if x)
+    rows.append(f"[쇼츠 문구] {pkg['shorts']['hook_text']}")
+    rows += [f"[썸네일] {a['top']} / {a['line1']} / {a['line2']}" for a in pkg.get("thumbnail_alts", [])]
+    rows += [f"[아이에게 한 문장] {pkg['kid_one_liner']}", f"[저녁 질문] {pkg['dinner_question']}"]
+    rows += [f"[개념] {c}" for c in pkg.get("key_concepts", [])]
+    poll = pkg["community_poll"]
+    rows += [f"[투표] {x}" for x in [poll["question"], *poll["options"]]]
     return "\n".join(rows)
 
 
 def check_numbers(pkg: dict, sources: str) -> list[str]:
-    """대본 숫자 근거 대조 ('19세기'·비유 수량 오탐 제외 및 million/billion/trillion 환산 보완)"""
     allowed = [n.replace(",", "") for n in NUM_RE.findall(sources)]
     values = [float(n) for n in allowed]
     for num, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s?(trillion|tn|billion|bn|million|mn)\b", sources, re.I):
@@ -1390,13 +1425,10 @@ def check_numbers(pkg: dict, sources: str) -> list[str]:
             token = m.group().rstrip(",").replace(",", "")
             value = float(token)
             unit = re.split(r"[\s,.!?…()]", text[m.end():m.end() + 6])[0]
-            # 일반 시대 표기(예: 19세기, 20세기, 21세기) 오탐 방지
             if unit.startswith("세기") and 1 <= value <= 21 and "." not in token:
                 continue
-            # 비유 속 가상 수량(예: 일개미 100마리, 1000칸) 오탐 방지
             if "." not in token and int(value) in METAPHOR_ROUNDS and unit.startswith(METAPHOR_UNITS):
                 continue
-            # '15초 설명', '5분 이해' 등 영상 길이 표현 오탐 방지
             if where in ("제목/썸네일", "쇼츠") and unit.startswith(("초", "분")) and value <= 60 and "." not in token:
                 continue
             if value <= 10 and "." not in token and not unit.startswith(("%", "퍼", "조", "억", "만", "천", "원", "배")):
@@ -1437,10 +1469,11 @@ def check_rules(pkg: dict, market_data: str) -> list[str]:
         issues.append("마지막 장면에 '예를 들어' 생활 장면이 없음")
 
     sh_nar = pkg["shorts"]["narration"]
+    sh_total = len(sh_nar) + len(pkg["shorts"].get("punchline") or "")
     if not sh_nar:
         issues.append("[쇼츠] 대사가 비어 있음")
-    if not SHORTS_LENGTH_RANGE[0] <= len(sh_nar) <= SHORTS_LENGTH_RANGE[1]:
-        issues.append(f"[쇼츠] 분량 {len(sh_nar)}자 (15~20초 기준 {SHORTS_LENGTH_RANGE[0]}~{SHORTS_LENGTH_RANGE[1]}자)")
+    if not SHORTS_LENGTH_RANGE[0] <= sh_total <= SHORTS_LENGTH_RANGE[1]:
+        issues.append(f"[쇼츠] 분량 {sh_total}자 (15~20초 기준 {SHORTS_LENGTH_RANGE[0]}~{SHORTS_LENGTH_RANGE[1]}자)")
 
     last_tail = f"{pkg['long_scenes'][-1]['narration'][-140:]} {pkg['long_scenes'][-1].get('punchline', '')}"
     for sig in BANNED_ENDING_SIGNALS:
@@ -1470,7 +1503,7 @@ def check_with_ai(pkg: dict, sources: str) -> list[str]:
 문제로 볼 것: 근거에 없는 사건·발언·원인·퍼센트(%), 헤드라인에 적히지 않은 인물/기업의 동기·속마음·협상 배경 추측,
 올랐다/내렸다 방향 오류, 사람·기관 혼동, 종목 추천이나 주가 전망 단정,
 헤드라인에 없는 큰따옴표 발언, 기사에 없는 '큰손 매도·급변·손절' 과장, 서로 다른 기사를 근거 없이 인과관계로 이은 것.
-비유(일개미, 쿠폰 등 가상 예시 포함), 일반 용어 설명, 아이 눈높이 질문, O/X 퀴즈, '예를 들어'로 시작하는 가상 생활 장면, 실제 수집 건수 안내, 새 사실 없는 건조한 반전 한 줄(punchline), 실전 확인 기준, 기사 방향에 맞는 썸네일 강조 카피는 문제가 아닙니다.
+비유(일개미, 쿠폰 등 가상 예시 포함), 기업 표현의 유머러스한 현실 번역, 일반 용어 설명, 아이 눈높이 질문, O/X 퀴즈, '예를 들어'로 시작하는 가상 생활 장면, 실제 수집 건수 안내, 새 사실 없는 건조한 반전 한 줄(punchline), 실전 확인 기준, 기사 방향에 맞는 썸네일 강조 카피는 문제가 아닙니다.
 JSON으로만 답하세요: {{"issues": ["[장면] 문제 문장 - 이유"]}}
 
 [근거]
@@ -1495,7 +1528,7 @@ def expand_short_scenes(pkg: dict, sources: str) -> None:
         if len(sc["narration"]) >= lo:
             continue
         prompt = f"""아래 단일 화자 1인칭 대화체 대본을 {lo}~{hi}자(공백 포함)로 늘려 다시 쓰세요. 첫·마지막 문장의 역할은 그대로 두세요.
-[근거]에 없는 사건·숫자·발언·동기·원인은 절대 추가하지 말고, 아이 눈높이 질문→생각→이유→원리→개념 비유와 확인 기준으로만 자연스럽게 늘리세요. 비유 속 가상 수량은 한글 수사로 쓰고 화자 표시('아빠:'/'아이:')는 넣지 마세요.
+[근거]에 없는 사건·숫자·발언·동기·원인은 절대 추가하지 말고, 짧은 호흡의 현실 번역·사물 비유·생활 확인 기준으로만 자연스럽게 늘리세요. 비유 속 가상 수량은 한글 수사로 쓰고 화자 표시('아빠:'/'아이:')는 넣지 마세요.
 JSON으로만 답하세요: {{"narration": "..."}}
 
 [근거]
@@ -1514,13 +1547,12 @@ JSON으로만 답하세요: {{"narration": "..."}}
 
 
 def verify_with_web(pkg: dict, market: str, sources: str) -> tuple[bool, list[dict]]:
-    """구글 검색으로 대본의 사실 주장을 하나씩 대조. 반환: (검증 실행 여부, 문제 목록)"""
     script = _script_texts_for_web(pkg)
     prompt = f"""당신은 방송 전 팩트체커입니다. 오늘은 {TODAY_STR}(한국 시간)입니다.
 [대본]의 사실 주장(사건, 숫자, 날짜, 방향, 누가 누구의 무엇을 샀는지, 누가 한 말인지)을 [수집 근거]와 **Google 검색**으로 확인하세요. 당신의 기억은 근거가 아닙니다.
 - 방금 수집된 [수집 근거] 헤드라인에 명시된 사실을 그대로 옮긴 것은 '확인불가'로 잡지 마세요.
 - 특히 잡아야 할 것: 휴장일에 '오늘 마감'이라고 하는 오류, 보도·추정 단계를 확정처럼 단정, 남의 제품을 '자체' 제품이라 오역, 헤드라인에 없는 동기·발언·수치 지어내기, 빠진 핵심 때문에 반대로 이해되는 문장.
-- 비유(일개미·쿠폰 등), 호기심 질문, O/X 퀴즈, '예를 들어' 가상 장면, 생활 확인 기준은 검사하지 않습니다.
+- 비유(일개미·쿠폰 등), 기업 용어의 건조한 유머 번역, 반전 한 줄 농담, 호기심 질문, O/X 퀴즈, '예를 들어' 가상 장면, 생활 확인 기준은 검사하지 않습니다.
 - `sentence`는 반드시 대본의 **한 줄 안에 있는 문장 그대로(앞의 `[장면]` 표시는 제외)** 적으세요.
 JSON만 출력하세요:
 {{"problems": [{{"sentence": "대본 한 줄에 있는 문장 그대로", "verdict": "틀림 또는 확인불가", "reason": "왜", "correct": "확인된 사실", "url": "근거 주소"}}]}}
@@ -1558,7 +1590,6 @@ JSON만 출력하세요:
 
 
 def apply_web_fixes(pkg: dict, problems: list[dict]) -> int:
-    """문제 문장만 안전하게 텍스트 필드에서만 교체(또는 삭제). 적용된 치환 건수 반환"""
     prompt = f"""아래 [문제]의 각 문장을 확인된 사실에 맞게 고치세요. 확인불가면 새 문장 없이 빈 문자열로 삭제합니다.
 차분한 1인칭 대화체 반말은 유지하고, [문제]에 적힌 확인된 사실 밖의 내용은 추가하지 마세요.
 JSON만 출력하세요: {{"replacements": [{{"old": "sentence 값 그대로", "new": "고친 문장"}}]}}
@@ -1588,6 +1619,12 @@ JSON만 출력하세요: {{"replacements": [{{"old": "sentence 값 그대로", "
     for key in ("title", "description", "thumbnail_top", "thumbnail_line1", "thumbnail_line2", "kid_one_liner", "dinner_question"):
         if isinstance(pkg.get(key), str):
             pkg[key] = _replace_text(pkg[key])
+
+    pkg["key_concepts"] = [x for x in (_replace_text(c) for c in pkg.get("key_concepts") or []) if x]
+    poll = pkg.get("community_poll") or {}
+    if poll:
+        poll["question"] = _replace_text(poll["question"])
+        poll["options"] = [x for x in (_replace_text(o) for o in poll["options"]) if x]
 
     for alt in pkg.get("thumbnail_alts") or []:
         for k in ("top", "line1", "line2"):
@@ -1666,9 +1703,129 @@ def generate_checked_package(news_data: dict) -> tuple[dict, list[str]]:
 
 
 # ============================================================
-# 7. ElevenLabs 단일 목소리 TTS 생성 + 1.15배속 + 정확한 자막 싱크
+# 7. ElevenLabs TTS + 무의존성 효과음(SFX) 자동 합성 & 정밀 믹싱
 # ============================================================
+def _load_pcm_stereo_44k(wav_path: str) -> array.array:
+    with wave.open(wav_path, "rb") as r:
+        raw = r.readframes(r.getnframes())
+    arr = array.array("h")
+    arr.frombytes(raw)
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr
+
+
+def _save_pcm_stereo_44k(wav_path: str, samples: array.array, framerate: int = 44100):
+    out_arr = array.array("h", samples)
+    if sys.byteorder == "big":
+        out_arr.byteswap()
+    with wave.open(wav_path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(framerate)
+        w.writeframes(out_arr.tobytes())
+
+
+def _get_sfx_samples(kind: str) -> array.array:
+    """방송용 담백한 SFX 3종(pop/ding/whoosh). assets/sfx/ 커스텀 파일이 있으면 우선 사용"""
+    if kind in SFX_CACHE:
+        return SFX_CACHE[kind]
+
+    # 1) 커스텀 SFX 파일 우선 탐색
+    if os.path.isdir(SFX_DIR):
+        for ext in (".wav", ".mp3", ".m4a"):
+            custom = os.path.join(SFX_DIR, f"{kind}{ext}")
+            if os.path.exists(custom):
+                conv = os.path.join(OUTPUT_DIR, f"_sfx_custom_{kind}.wav")
+                res = subprocess.run([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", custom, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", conv,
+                ], capture_output=True, text=True)
+                if res.returncode == 0 and os.path.exists(conv):
+                    SFX_CACHE[kind] = _load_pcm_stereo_44k(conv)
+                    return SFX_CACHE[kind]
+
+    # 2) 무의존성 절차적 SFX 합성 (44.1kHz stereo 16-bit PCM)
+    sr = 44100
+    buf = array.array("h")
+    if kind == "pop":
+        dur = 0.085
+        n = int(sr * dur)
+        phase = 0.0
+        for i in range(n):
+            u = i / max(n - 1, 1)
+            freq = 250.0 + 340.0 * (u ** 0.75)
+            phase += 2.0 * math.pi * freq / sr
+            env = math.sin(math.pi * u) ** 0.8 * math.exp(-u * 2.4)
+            val = int(max(-1.0, min(1.0, (math.sin(phase) + 0.18 * math.sin(phase * 2.0)) * env * 0.30)) * 32767)
+            buf.append(val)
+            buf.append(val)
+    elif kind == "ding":
+        dur = 0.42
+        n = int(sr * dur)
+        for i in range(n):
+            t = i / sr
+            atk = min(1.0, t / 0.005)
+            env = atk * math.exp(-t * 8.5)
+            sig = (
+                0.70 * math.sin(2.0 * math.pi * 880.0 * t)
+                + 0.22 * math.sin(2.0 * math.pi * 1318.5 * t)
+                + 0.12 * math.sin(2.0 * math.pi * 1760.0 * t)
+            )
+            val = int(max(-1.0, min(1.0, sig * env * 0.26)) * 32767)
+            buf.append(val)
+            buf.append(val)
+    else:  # whoosh (부드러운 로우패스 에어 스윕)
+        dur = 0.22
+        n = int(sr * dur)
+        rng = random.Random(2027)
+        lp = 0.0
+        for i in range(n):
+            u = i / max(n - 1, 1)
+            alpha = 0.04 + 0.20 * math.sin(math.pi * u)
+            lp = lp + alpha * (rng.uniform(-1.0, 1.0) - lp)
+            env = math.sin(math.pi * u) ** 1.4
+            val = int(max(-1.0, min(1.0, lp * env * 0.42)) * 32767)
+            buf.append(val)
+            buf.append(val)
+
+    SFX_CACHE[kind] = buf
+    return buf
+
+
+def mix_sfx_into_wav(wav_path: str, events: list[tuple[float, str, float]]) -> None:
+    """음성 WAV에 샘플 단위로 담백한 SFX를 직접 믹싱 (FFmpeg 부하 없음)"""
+    if not events or not os.path.exists(wav_path):
+        return
+    try:
+        voice = _load_pcm_stereo_44k(wav_path)
+        n_voice = len(voice)
+        for t_sec, kind, gain in events:
+            if t_sec < 0:
+                continue
+            sfx = _get_sfx_samples(kind)
+            start = int(t_sec * 44100) * 2
+            if start >= n_voice:
+                continue
+            end = min(n_voice, start + len(sfx))
+            for idx in range(end - start):
+                mixed = voice[start + idx] + int(sfx[idx] * gain)
+                if mixed > 32767:
+                    mixed = 32767
+                elif mixed < -32768:
+                    mixed = -32768
+                voice[start + idx] = mixed
+        _save_pcm_stereo_44k(wav_path, voice)
+    except Exception as e:
+        print(f"[경고] SFX 믹싱 건너뜀 ({os.path.basename(wav_path)}): {e}")
+
+
 def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
+    # 자막은 O/X로 유지하되, TTS 전송 직전에만 한글 발음으로 보정해 영어 억양 튐 방지
+    tts_text = re.sub(r"O\s?일까", "오일까", text)
+    tts_text = re.sub(r"X\s?일까", "엑스일까", tts_text)
+    tts_text = re.sub(r"\bO/X\b", "오엑스", tts_text)
+
     url = _url(("api", "elevenlabs", "io"), f"/v1/text-to-speech/{ELEVENLABS_VOICE_ID}")
     params = {"output_format": "mp3_44100_128"}
     headers = {
@@ -1677,7 +1834,7 @@ def synthesize_tts(text: str, out_mp3: str, retries: int = 3) -> str:
         "Accept": "audio/mpeg",
     }
     payload = {
-        "text": text,
+        "text": tts_text,
         "model_id": ELEVENLABS_MODEL,
         "voice_settings": {
             "stability": 0.55,
@@ -1736,6 +1893,17 @@ def _wav_duration(path: str) -> float:
         return r.getnframes() / float(r.getframerate())
 
 
+def split_at_quiz(text: str) -> list[tuple[str, bool]]:
+    """퀴즈 질문 바로 뒤에서 자름. (조각, 뒤에 쉬는지)"""
+    parts, start = [], 0
+    for m in QUIZ_QUESTION_RE.finditer(text):
+        parts.append((text[start:m.end()].strip(), True))
+        start = m.end()
+    if text[start:].strip():
+        parts.append((text[start:].strip(), False))
+    return parts
+
+
 def append_silence(wav_path: str, seconds: float):
     with wave.open(wav_path, "rb") as r:
         params, data = r.getparams(), r.readframes(r.getnframes())
@@ -1743,6 +1911,15 @@ def append_silence(wav_path: str, seconds: float):
     with wave.open(wav_path, "wb") as w:
         w.setparams(params)
         w.writeframes(data + pad)
+
+
+def prepend_silence(wav_path: str, seconds: float):
+    with wave.open(wav_path, "rb") as r:
+        params, data = r.getparams(), r.readframes(r.getnframes())
+    pad = b"\x00" * (int(params.framerate * seconds) * params.nchannels * params.sampwidth)
+    with wave.open(wav_path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(pad + data)
 
 
 def _split_part_durs(chunks: list[str], total_sec: float) -> list[float]:
@@ -1757,32 +1934,61 @@ def synthesize_scene_audio_and_subs(
     sc: dict,
     prefix: str,
     max_chars: int = 16,
-) -> tuple[str, list[str], list[float], float]:
-    """장면 본문 1회(+ 반전 한 줄 1회)만 단일 목소리로 합성해 흐름을 매끄럽게 유지"""
-    parts = [sc["narration"].strip()]
-    if sc.get("punchline"):
-        parts.append(sc["punchline"].strip())
-    parts = [p for p in parts if p]
-    if not parts:
+) -> tuple[str, list[str], list[float], float, dict | None]:
+    """본문(퀴즈 질문 직후 1.5초 생각 시간 포함) + 반전 펀치라인(0.48초 정적 선행) 합성"""
+    nar_text = (sc.get("narration") or "").strip()
+    punch_text = (sc.get("punchline") or "").strip()
+    if not nar_text:
         raise RuntimeError(f"음성 합성할 대사가 비어 있습니다: {prefix}")
 
     wavs, sub_chunks, sub_durs = [], [], []
-    total_sec = 0.0
-    for n, text in enumerate(parts):
-        mp3, wav = f"{prefix}_part{n}.mp3", f"{prefix}_part{n}.wav"
-        synthesize_tts(text, mp3)
-        speed_up_audio(mp3, wav, speed=AUDIO_SPEED)
-        part_sec = _wav_duration(wav)
-        if n < len(parts) - 1:
-            pause = 0.45
-            append_silence(wav, pause)
-            part_sec += pause
+    nar_sec = 0.0
+    for i, (segment, pause) in enumerate(split_at_quiz(nar_text)):
+        if i > 0:
             time.sleep(0.15)
-        chunks = split_subtitles(text, max_chars=max_chars)
+        mp3_0, wav_0 = f"{prefix}_part0_{i}.mp3", f"{prefix}_part0_{i}.wav"
+        synthesize_tts(segment, mp3_0)
+        speed_up_audio(mp3_0, wav_0, speed=AUDIO_SPEED)
+        seg_sec = _wav_duration(wav_0)
+        chunks = split_subtitles(segment, max_chars=max_chars)
+        durs = _split_part_durs(chunks, seg_sec)
+        if pause and durs:  # 질문 자막을 띄운 채로 생각할 시간
+            append_silence(wav_0, QUIZ_PAUSE_SEC)
+            durs[-1] += QUIZ_PAUSE_SEC
+            seg_sec += QUIZ_PAUSE_SEC
         sub_chunks.extend(chunks)
-        sub_durs.extend(_split_part_durs(chunks, part_sec))
-        wavs.append(wav)
-        total_sec += part_sec
+        sub_durs.extend(durs)
+        wavs.append(wav_0)
+        nar_sec += seg_sec
+
+    total_sec = nar_sec
+    punch_meta = None
+
+    if punch_text:
+        time.sleep(0.15)
+        mp3_1, wav_1 = f"{prefix}_part1.mp3", f"{prefix}_part1.wav"
+        synthesize_tts(punch_text, mp3_1)
+        speed_up_audio(mp3_1, wav_1, speed=AUDIO_SPEED)
+        punch_voice_sec = _wav_duration(wav_1)
+        prepend_silence(wav_1, PUNCH_PAUSE_SEC)
+        wavs.append(wav_1)
+
+        punch_sub_start = len(sub_chunks)
+        p_chunks = split_subtitles(punch_text, max_chars=max_chars)
+        p_durs = _split_part_durs(p_chunks, punch_voice_sec)
+        if p_durs:
+            p_durs[0] += PUNCH_PAUSE_SEC
+        sub_chunks.extend(p_chunks)
+        sub_durs.extend(p_durs)
+
+        total_sec = nar_sec + PUNCH_PAUSE_SEC + punch_voice_sec
+        punch_meta = {
+            "sub_start": punch_sub_start,
+            "text": punch_text,
+            "mute_start": max(0.0, nar_sec - 0.04),
+            "mute_end": total_sec + 0.06,
+            "ding_at": nar_sec + 0.04,
+        }
 
     out = f"{prefix}_voice.wav"
     with wave.open(out, "wb") as w:
@@ -1791,11 +1997,11 @@ def synthesize_scene_audio_and_subs(
                 if n == 0:
                     w.setparams(r.getparams())
                 w.writeframes(r.readframes(r.getnframes()))
-    return out, sub_chunks, sub_durs, total_sec
+    return out, sub_chunks, sub_durs, total_sec, punch_meta
 
 
 # ============================================================
-# 8. 실사 배경: 내 사진 -> Pixabay 영상(24h 캐시) -> 커먼즈/Pixabay 사진 -> 다크 배경
+# 8. 실사 배경: 내 사진 -> Pixabay 영상(동적 템포 + 3-카메라) -> 커먼즈/Pixabay 사진 -> 다크 배경
 # ============================================================
 def _save_photo(url: str, out_path: str) -> bool:
     resp = requests.get(url, headers=PHOTO_UA, timeout=30)
@@ -1901,7 +2107,6 @@ def _pixabay_photo(query: str, out_path: str, portrait: bool):
 
 
 def find_videos(query: str, out_prefix: str, category: str = "경제", portrait: bool = False):
-    """Pixabay 자료 영상(최대 5개). 비율 맞는 클립 우선, 1초 지점 스틸컷 추출. 실패 시 None"""
     if not (PIXABAY_API_KEY and query):
         return None
     paths, credits = [], []
@@ -1963,16 +2168,26 @@ def find_videos(query: str, out_prefix: str, category: str = "경제", portrait:
     }
 
 
-def build_background(videos: list[str], duration: float, size: tuple[int, int], out_mp4: str) -> str:
-    """원본 소리 제거, 8초(CLIP_SECONDS)마다 클립 + 정적 와이드/타이트 2-카메라 교차"""
+def build_background(
+    videos: list[str],
+    duration: float,
+    size: tuple[int, int],
+    out_mp4: str,
+    clip_seconds: float = CLIP_SECONDS,
+) -> str:
+    """구간별 동적 템포(훅 4.5초/쇼츠 3.0초/본론 7.5초) + 와이드/타이트/우측 강조 3-카메라 교차"""
     w, h = size
     parts, t, i = [], 0.0, 0
     while t < duration + 0.5:
-        length = min(CLIP_SECONDS, max(duration + 0.5 - t, 1.0))
+        length = min(clip_seconds, max(duration + 0.5 - t, 1.0))
         part = f"{out_mp4}.part{i}.mp4"
-        if i % 2 == 1:
+        cam = i % 3
+        if cam == 1:
             sw, sh = (int(w * 1.18) // 2) * 2, (int(h * 1.18) // 2) * 2
             scale_crop = f"scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={w}:{h}:(iw-{w})*0.5:(ih-{h})*0.44"
+        elif cam == 2:
+            sw, sh = (int(w * 1.12) // 2) * 2, (int(h * 1.12) // 2) * 2
+            scale_crop = f"scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={w}:{h}:(iw-{w})*0.64:(ih-{h})*0.5"
         else:
             scale_crop = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
         vf = f"{scale_crop},eq=brightness=-0.03:contrast=1.05:saturation=0.92,fps={FPS},setsar=1,format=yuv420p"
@@ -2065,7 +2280,7 @@ def photo_background(path: str | None, width: int, height: int, dim: int = 80, t
 
 
 # ============================================================
-# 9. 따뜻한 다크 슬레이트 오버레이 & 3색 키네틱 무박스 자막 렌더링
+# 9. 오버레이 · 3색 키네틱 자막 · 풀스크린 반전 임팩트 컷 렌더링
 # ============================================================
 def _draw_centered_text(draw, box, text, font, fill, stroke_width=0, stroke_fill=None):
     x0, y0, x1, y1 = box
@@ -2211,7 +2426,6 @@ def _draw_subtitle(
     total = sum(b[3] - b[1] for b in heights) + gap * max(len(lines) - 1, 0)
     top_y = bottom - total
 
-    # 밝은 반전 화면 위에서는 진한 먹색 글씨, 어두운 화면은 3색 강조+그림자
     under = img.crop((w // 4, max(0, top_y), w * 3 // 4, min(h, bottom))).convert("L").resize((1, 1)).getpixel((0, 0))
     alpha = img.getpixel((w // 2, max(0, min(h - 1, top_y))))[3]
     dark_on_light = (under > 175 and alpha > 210)
@@ -2274,8 +2488,58 @@ def _render_photo_cut(
     return img
 
 
+def _render_impact_cut(
+    mode: str,
+    scene_label: str,
+    punch_text: str,
+    accent_rgb=ACCENT_ORANGE,
+    badge: str = "현실 번역",
+) -> tuple[Image.Image, Image.Image]:
+    """반전 펀치라인 전용 풀스크린 고대비 임팩트 컷 (BGM 무음 드롭과 동시 전환)"""
+    w, h = (1920, 1080) if mode == "long" else (1080, 1920)
+    img = Image.new("RGBA", (w, h), (10, 13, 20, 238))
+    draw = ImageDraw.Draw(img)
+    long = mode == "long"
+
+    bf = load_korean_font(38 if long else 44)
+    bbb = draw.textbbox((0, 0), badge, font=bf)
+    bw, bh = (bbb[2] - bbb[0]) + 54, (bbb[3] - bbb[1]) + 24
+    bx0 = (w - bw) // 2
+    by0 = 240 if long else 610
+    draw.rounded_rectangle([(bx0, by0), (bx0 + bw, by0 + bh)], radius=bh // 2, fill=accent_rgb + (255,))
+    _draw_centered_text(draw, (bx0, by0, bx0 + bw, by0 + bh), badge, bf, (255, 255, 255, 255))
+
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    max_w = w - (280 if long else 140)
+    fsize = 104 if long else 92
+    floor = 64 if long else 58
+    font = load_korean_font(fsize)
+    lines = wrap_text(ld, punch_text, font, max_w)
+    while fsize > floor and len(lines) > 3:
+        fsize -= 6
+        font = load_korean_font(fsize)
+        lines = wrap_text(ld, punch_text, font, max_w)
+    lines = lines[:3]
+
+    gap = 26 if long else 24
+    heights = [ld.textbbox((0, 0), ln, font=font) for ln in lines]
+    total_h = sum(b[3] - b[1] for b in heights) + gap * max(len(lines) - 1, 0)
+    cy = (h - total_h) // 2 + (30 if long else 20)
+    for idx_l, (ln, bb) in enumerate(zip(lines, heights)):
+        col = DOC_AMBER if idx_l == len(lines) - 1 else DOC_WHITE
+        lw = bb[2] - bb[0]
+        ld.text(((w - lw) // 2 - bb[0], cy - bb[1]), ln, font=font, fill=col + (255,))
+        cy += (bb[3] - bb[1]) + gap
+
+    bar_w = 180 if long else 160
+    bar_y = cy + 28
+    draw.rounded_rectangle([(w // 2 - bar_w // 2, bar_y), (w // 2 + bar_w // 2, bar_y + 8)], radius=4, fill=DOC_AMBER + (240,))
+    _draw_top_chrome(img, scene_label, mode=mode, accent_rgb=accent_rgb)
+    return img, layer
+
+
 def _draw_marked_lines(img, lines, font, cx, top, base, highlight_words, warn_words, gap=14):
-    """그림자 큰 글씨. 핵심 단어는 노랑, 주의 단어는 코랄"""
     draw = ImageDraw.Draw(img)
     space = _text_width(draw, " ", font)
     shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
@@ -2305,7 +2569,6 @@ def _draw_marked_lines(img, lines, font, cx, top, base, highlight_words, warn_wo
 
 
 def _pop_layer(layer: Image.Image, scale: float, opacity: float) -> Image.Image:
-    """글자 층을 글자 중심 기준으로 확대/축소"""
     box = layer.getbbox()
     out = Image.new("RGBA", layer.size, (0, 0, 0, 0))
     if not box:
@@ -2321,7 +2584,6 @@ def _pop_layer(layer: Image.Image, scale: float, opacity: float) -> Image.Image:
 
 def _render_clean_card(mode: str, scene_label: str, category: str, spec: dict, accent_rgb=(72, 104, 108),
                        highlight_words=(), warn_words=()):
-    """반환: (배경+고정 글, 새로 등장하는 글 층)"""
     w, h = (1920, 1080) if mode == "long" else (1080, 1920)
     img = photo_background(CURRENT_PHOTO["path"] if CURRENT_PHOTO else None, w, h, dim=78)
     new_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -2379,7 +2641,6 @@ def _render_clean_card(mode: str, scene_label: str, category: str, spec: dict, a
         else:
             base = DOC_WHITE
         if i < visible and lines:
-            # steps는 방금 나온 항목만, 나머지 카드는 전부 등장 효과
             is_new = kind != "steps" or i == visible - 1
             _draw_marked_lines(new_layer if is_new else img, lines, font, w // 2, y, base, highlight_words, warn_words, gap=10 if long else 14)
         y += max(len(lines), 1) * (font.size + (10 if long else 12)) + (18 if long else 44)
@@ -2405,6 +2666,7 @@ def render_scene_frames(
     title: str,
     cards: list[dict],
     sub_chunks: list[str],
+    sub_durs: list[float],
     out_prefix: str,
     highlight_words: list[str],
     warn_words: list[str],
@@ -2414,46 +2676,73 @@ def render_scene_frames(
     hook_badge: str = "",
     is_hook: bool = False,
     is_final_payoff: bool = False,
-) -> list:
+    punch_meta: dict | None = None,
+) -> tuple[list, list[tuple[float, str, float]]]:
+    """장면 프레임과 정밀 타이밍 SFX 이벤트 목록을 함께 반환"""
     deck = expand_slide_deck(title, cards)
-    n_sub = max(len(sub_chunks), 1)
+    punch_start = punch_meta["sub_start"] if punch_meta else len(sub_chunks)
+    n_nar = max(punch_start, 1)
     n_cards = max(len(deck) - 1, 1)
-    opening_cut = n_sub if is_hook else min(2, max(1, int(round(n_sub * 0.16))))
-    remain_subs = max(1, n_sub - opening_cut)
+    opening_cut = n_nar if is_hook else min(2, max(1, int(round(n_nar * 0.14))))
+    remain_subs = max(1, n_nar - opening_cut)
 
     cache = {}
-    frames = []  # (자막번호, 경로, 시간비율 정보)
+    frames = []
+    sfx_events: list[tuple[float, str, float]] = [(0.02, "whoosh", 0.34)]
+    quiz_ding_used = False
     prev_slide = None
+    t_cursor = 0.0
     use_png = bool(CURRENT_PHOTO and CURRENT_PHOTO.get("videos"))
+
     for sub_idx, sub_text in enumerate(sub_chunks):
-        slide = 0 if (is_hook or sub_idx < opening_cut) else (1 + min(n_cards - 1, int((sub_idx - opening_cut) * n_cards / remain_subs)))
+        is_punch = bool(punch_meta and sub_idx >= punch_start)
+        if is_punch:
+            slide = -1
+        elif is_hook or sub_idx < opening_cut:
+            slide = 0
+        else:
+            slide = 1 + min(n_cards - 1, int((sub_idx - opening_cut) * n_cards / remain_subs))
+
         if slide not in cache:
-            spec = deck[slide]
-            if slide == 0:
+            if slide == -1:
+                cache[slide] = _render_impact_cut(
+                    mode, scene_label, punch_meta["text"], accent_rgb=ACCENT_ORANGE,
+                    badge=punch_meta.get("badge", "현실 번역"),
+                )
+            elif slide == 0:
                 base = _render_photo_cut(
-                    mode, scene_label, spec["title"],
+                    mode, scene_label, deck[0]["title"],
                     accent_rgb=accent_rgb, tint_rgb=tint_rgb, badge_text=hook_badge,
                 )
                 cache[slide] = (base, None)
             else:
                 cache[slide] = _render_clean_card(
-                    mode, scene_label, category, spec, accent_rgb=accent_rgb,
+                    mode, scene_label, category, deck[slide], accent_rgb=accent_rgb,
                     highlight_words=highlight_words, warn_words=warn_words,
                 )
+
         base, layer = cache[slide]
-        high_e = is_hook or (is_final_payoff and sub_idx >= n_sub - 4)
-        # 새 글이 나올 때만 0.17초 '톡' 효과 (이후는 고정)
+        high_e = is_hook or (is_final_payoff and sub_idx >= n_nar - 4)
+
         steps = [(None, None, None)]
         if layer is not None and slide != prev_slide:
             steps = [(0.82, 0.6, 2 / FPS), (1.07, 1.0, 2 / FPS), (1.0, 1.0, None)]
+            if slide > 0:
+                sfx_events.append((t_cursor, "pop", 0.45))
+
+        if not is_punch and not quiz_ding_used and re.search(r"O\s?일까|X\s?일까|오일까|엑스일까|틀릴까|O/X|퀴즈", sub_text):
+            sfx_events.append((t_cursor, "ding", 0.30))
+            quiz_ding_used = True
+
         prev_slide = slide
         for n, (scale, opacity, dur) in enumerate(steps):
             frame = base.copy()
             if layer is not None:
                 frame.alpha_composite(layer if scale in (None, 1.0) else _pop_layer(layer, scale, opacity))
-            _draw_subtitle(frame, sub_text, mode=mode, highlight_words=highlight_words, warn_words=warn_words, high_energy=high_e)
-            if terms and sub_idx in terms:
-                _draw_term_banner(frame, terms[sub_idx], mode)
+            if not is_punch:
+                _draw_subtitle(frame, sub_text, mode=mode, highlight_words=highlight_words, warn_words=warn_words, high_energy=high_e)
+                if terms and sub_idx in terms:
+                    _draw_term_banner(frame, terms[sub_idx], mode)
             if use_png:
                 out_path = f"{out_prefix}_f_{sub_idx}_{n}.png"
                 frame.save(out_path, format="PNG", compress_level=1)
@@ -2461,7 +2750,12 @@ def render_scene_frames(
                 out_path = f"{out_prefix}_f_{sub_idx}_{n}.jpg"
                 frame.convert("RGB").save(out_path, format="JPEG", quality=92)
             frames.append((sub_idx, out_path, dur))
-    return frames
+        t_cursor += sub_durs[sub_idx] if sub_idx < len(sub_durs) else 0.0
+
+    if punch_meta:
+        sfx_events.append((punch_meta["ding_at"], "ding", 0.40))
+
+    return frames, sfx_events
 
 
 def render_scene_mp4(
@@ -2472,7 +2766,8 @@ def render_scene_mp4(
     out_mp4: str,
     concat_txt: str,
     bg_videos: list[str] | None = None,
-):
+    clip_seconds: float = CLIP_SECONDS,
+) -> float:
     padded = list(sub_durs)
     if padded:
         padded[-1] += 0.25
@@ -2480,7 +2775,7 @@ def render_scene_mp4(
     ordered = []
     for sub_idx, path, dur in frames:
         total = max(0.08, padded[sub_idx])
-        if dur is None:  # 효과 프레임이 쓴 시간을 뺀 나머지 (자막 싱크 유지)
+        if dur is None:
             dur = max(0.04, total - used.get(sub_idx, 0.0))
         else:
             used[sub_idx] = used.get(sub_idx, 0.0) + dur
@@ -2498,7 +2793,7 @@ def render_scene_mp4(
     if bg_videos:
         with Image.open(ordered[0][0]) as im:
             first_size = im.size
-        bg = build_background(bg_videos, safe_dur, first_size, f"{out_mp4}.bg.mp4")
+        bg = build_background(bg_videos, safe_dur, first_size, f"{out_mp4}.bg.mp4", clip_seconds=clip_seconds)
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", bg,
@@ -2530,6 +2825,7 @@ def render_scene_mp4(
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg 장면 렌더링 실패 ({out_mp4}): {res.stderr}")
+    return safe_dur
 
 
 # ============================================================
@@ -2723,7 +3019,7 @@ def make_shorts_thumbnail(hook: str, category: str, theme_key: str, match_hint: 
 
 
 # ============================================================
-# 11. FFmpeg 병합 · BGM 자동 더킹 · 음량 정규화 · 업로드 · 텔레그램
+# 11. FFmpeg 병합 · BGM 자동 더킹 & 반전 무음 드롭 · 업로드 · 텔레그램
 # ============================================================
 def concat_mp4_files(mp4_list: list[str], out_mp4: str, list_txt: str):
     if not mp4_list:
@@ -2748,28 +3044,46 @@ def find_bgm_path() -> str | None:
     return None
 
 
-def mix_bgm_into_video(in_mp4: str, out_mp4: str, bgm_path: str | None) -> str:
+def mix_bgm_into_video(
+    in_mp4: str,
+    out_mp4: str,
+    bgm_path: str | None,
+    mute_ranges: list[tuple[float, float]] | None = None,
+) -> str:
     if not bgm_path:
         return in_mp4
-    filter_norm = (
-        f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice_main][voice_sc];"
-        f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-        f"lowpass=f=2800,volume={BGM_VOLUME:.3f},afade=t=in:st=0:d=1.5[bgm_soft];"
-        f"[bgm_soft][voice_sc]sidechaincompress=threshold=0.02:ratio=5:attack=30:release=500[bgm_duck];"
-        f"[voice_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-    )
-    res = subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", in_mp4, "-stream_loop", "-1", "-i", bgm_path,
-        "-filter_complex", filter_norm,
-        "-map", "0:v", "-map", "[aout]",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-        "-shortest", "-movflags", "+faststart", out_mp4,
-    ], capture_output=True, text=True)
-    if res.returncode == 0 and os.path.exists(out_mp4):
-        print(f"[BGM 자동 더킹 합성 완료] {os.path.basename(out_mp4)}")
-        return out_mp4
-    print(f"[경고] BGM 합성 실패, 음성만 유지: {res.stderr[:200]}")
+
+    mute_expr = ""
+    if mute_ranges:
+        parts = [f"between(t,{max(0.0, s):.2f},{e:.2f})" for s, e in mute_ranges if e > s]
+        if parts:
+            mute_expr = f",volume=0:enable='{'+'.join(parts)}'"
+
+    for use_mute in (bool(mute_expr), False):
+        m_filt = mute_expr if use_mute else ""
+        filter_norm = (
+            f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[voice_main][voice_sc];"
+            f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"lowpass=f=2800,volume={BGM_VOLUME:.3f},afade=t=in:st=0:d=1.5[bgm_soft];"
+            f"[bgm_soft][voice_sc]sidechaincompress=threshold=0.02:ratio=5:attack=30:release=500{m_filt}[bgm_duck];"
+            f"[voice_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+        )
+        res = subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", in_mp4, "-stream_loop", "-1", "-i", bgm_path,
+            "-filter_complex", filter_norm,
+            "-map", "0:v", "-map", "[aout]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-shortest", "-movflags", "+faststart", out_mp4,
+        ], capture_output=True, text=True)
+        if res.returncode == 0 and os.path.exists(out_mp4):
+            note = f"무음 드롭 {len(mute_ranges)}회 포함" if use_mute else "더킹 단독"
+            print(f"[BGM 자동 더킹 합성 완료 ({note})] {os.path.basename(out_mp4)}")
+            return out_mp4
+        if not use_mute:
+            print(f"[경고] BGM 합성 실패, 음성만 유지: {res.stderr[:200]}")
+        else:
+            print(f"[경고] 무음 드롭 필터 실패, 일반 더킹으로 재시도: {res.stderr[:160]}")
     return in_mp4
 
 
@@ -2867,8 +3181,8 @@ def send_telegram_document(file_path: str, caption: str = ""):
 
 def build_long_description(pkg: dict, credits: list[str]) -> str:
     parts = [
-        f"어른도 아이 눈높이로 이해하고, 들은 그대로 아이에게 설명해 주는 경제·과학 이야기 [{CHANNEL_NAME}]입니다.",
-        f"오늘은 '{pkg['kid_one_liner']}' 이야기를 질문→생각→이유→원리→개념 5단계로 쉽게 풀어봤어요.",
+        f"어른은 피식 웃으며 귀에 쏙쏙 꽂히게 듣고, 들은 그대로 아이에게 설명해 주는 경제·과학 이야기 [{CHANNEL_NAME}]입니다.",
+        f"오늘은 '{pkg['kid_one_liner']}' 이야기를 현실 번역과 쉬운 비유로 가볍게 풀어봤어요.",
         "",
         "[오늘의 핵심 내용]",
         pkg["description"],
@@ -2898,7 +3212,7 @@ def build_long_description(pkg: dict, credits: list[str]) -> str:
 def save_script_txt(pkg: dict, issues: list[str], out_path: str) -> str:
     poll = pkg["community_poll"]
     lines = [
-        f"=== {TODAY_STR} {CHANNEL_NAME} 단일 목소리 대화체 대본 (배속 {AUDIO_SPEED}x) ===",
+        f"=== {TODAY_STR} {CHANNEL_NAME} 7차 고도화 대본 (단일 화자 {AUDIO_SPEED}x · SFX · 퀴즈 1.5s · 무음 드롭) ===",
         f"롱폼 제목: {pkg['title']}",
         f"썸네일 A안 ({pkg['thumbnail_switch']} / {pkg['thumbnail_theme']}): [{pkg['thumbnail_top']}] {pkg['thumbnail_line1']} / {pkg['thumbnail_line2']}",
         f"썸네일 B안 ({pkg['thumbnail_alts'][0]['switch']}): [{pkg['thumbnail_alts'][0]['top']}] {pkg['thumbnail_alts'][0]['line1']} / {pkg['thumbnail_alts'][0]['line2']}",
@@ -2922,7 +3236,7 @@ def save_script_txt(pkg: dict, issues: list[str], out_path: str) -> str:
             f"[장면 {i} - {sc['role']} / {sc['category']}] {sc['subtitle']}",
             f"카드 구성: opening -> {card_types}",
             sc["narration"],
-            f"반전 한 줄: {sc['punchline']}" if sc["punchline"] else "",
+            f"[무음 드롭 반전 펀치라인] {sc['punchline']}" if sc["punchline"] else "",
             "",
         ])
     sh = pkg["shorts"]
@@ -2930,6 +3244,7 @@ def save_script_txt(pkg: dict, issues: list[str], out_path: str) -> str:
         "=== 15~20초 쇼츠 대본 ===",
         f"쇼츠 제목: {sh['title']}",
         sh["narration"],
+        f"[무음 드롭 반전 펀치라인] {sh['punchline']}" if sh.get("punchline") else "",
         "",
         "=== 자동 검사 결과 ===",
         "\n".join(issues) if issues else "통과",
@@ -2944,7 +3259,7 @@ def save_script_txt(pkg: dict, issues: list[str], out_path: str) -> str:
 # 12. 메인 파이프라인
 # ============================================================
 def main():
-    print(f"=== [{TODAY_STR}] {CHANNEL_NAME} 단일 목소리 대화체 봇 실행 ({AUDIO_SPEED}배속) ===")
+    print(f"=== [{TODAY_STR}] {CHANNEL_NAME} 7차 고도화 봇 실행 (단일 화자 {AUDIO_SPEED}x · SFX · 퀴즈 1.5s · 무음 드롭) ===")
     resolve_korean_font_path()
     bgm_path = find_bgm_path()
     print(f"[BGM] {bgm_path if bgm_path else '없음 (음성만 출력)'}")
@@ -2953,7 +3268,7 @@ def main():
     pkg, issues = generate_checked_package(news_data)
     script_txt = save_script_txt(pkg, issues, os.path.join(OUTPUT_DIR, f"script_{DATE_TAG}.txt"))
 
-    if pkg.get("hold"):  # 틀렸거나 확인 안 된 문장이 남으면 음성·영상·업로드를 하지 않음
+    if pkg.get("hold"):
         head = "<b>⛔ 업로드 보류: 확인 안 된 문장이 남아 있어요</b>\n다시 실행하면 새 대본을 만들어요.\n"
         send_telegram_message(head + "\n".join(f"- {html.escape(str(i)[:250])}" for i in issues[:10]))
         send_telegram_document(script_txt, caption=f"{TODAY_STR} 보류된 대본")
@@ -2961,17 +3276,20 @@ def main():
 
     global CURRENT_PHOTO
     long_mp4_parts = []
+    long_mute_ranges: list[tuple[float, float]] = []
     used_terms: set = set()
+    punch_badges = ["현실 번역", "쉽게 말하면", "아빠의 한 줄"]
+    badge_no = datetime.now(KST).timetuple().tm_yday
     credits: list[str] = []
     thumb_photos: list[str] = []
     total_long_sec = 0.0
     t_cfg = THUMB_THEMES.get(pkg["thumbnail_theme"], THUMB_THEMES["crisis"])
 
-    # 1) 전용 훅 (0~20초): 첫 문장 제목 일치 + 썸네일 테마 색감/뱃지 미러링
+    # 1) 전용 훅 (0~20초): 4.5초 클립 템포 + 썸네일 색감 미러링
     hook = pkg["hook"]
     print("[전용 훅 0~20초] 생성 시작")
     hook_prefix = os.path.join(OUTPUT_DIR, f"long_{DATE_TAG}_0_hook")
-    hook_wav, hook_subs, hook_durs, hook_dur = synthesize_scene_audio_and_subs(hook, hook_prefix, max_chars=14)
+    hook_wav, hook_subs, hook_durs, hook_dur, hook_punch = synthesize_scene_audio_and_subs(hook, hook_prefix, max_chars=14)
     CURRENT_PHOTO = (
         find_videos(hook["photo_query"], hook_prefix, "훅")
         or find_photo(hook["photo_subject"], hook["photo_query"], f"{hook_prefix}_photo.jpg", category="훅")
@@ -2979,13 +3297,14 @@ def main():
     if CURRENT_PHOTO:
         credits.append(CURRENT_PHOTO["credit"])
         thumb_photos.append(CURRENT_PHOTO["path"])
-    hook_frames = render_scene_frames(
+    hook_frames, hook_sfx = render_scene_frames(
         mode="long",
         scene_label="핵심 오프닝",
         category="훅",
         title=hook["subtitle"],
         cards=[],
         sub_chunks=hook_subs,
+        sub_durs=hook_durs,
         out_prefix=hook_prefix,
         highlight_words=hook["highlight_words"],
         warn_words=hook["warn_words"],
@@ -2994,20 +3313,25 @@ def main():
         tint_rgb=t_cfg["tint"],
         hook_badge=pkg["thumbnail_top"],
         is_hook=True,
+        punch_meta=hook_punch,
     )
+    mix_sfx_into_wav(hook_wav, hook_sfx)
     hook_mp4 = f"{hook_prefix}.mp4"
-    render_scene_mp4(hook_frames, hook_durs, hook_dur, hook_wav, hook_mp4, f"{hook_prefix}_concat.txt",
-                     bg_videos=(CURRENT_PHOTO or {}).get("videos"))
+    hook_actual = render_scene_mp4(
+        hook_frames, hook_durs, hook_dur, hook_wav, hook_mp4, f"{hook_prefix}_concat.txt",
+        bg_videos=(CURRENT_PHOTO or {}).get("videos"),
+        clip_seconds=HOOK_CLIP_SECONDS,
+    )
     long_mp4_parts.append(hook_mp4)
-    total_long_sec += hook_dur
+    total_long_sec += hook_actual
     print(f"  -> 훅 길이: {hook_dur:.1f}초")
 
-    # 2) 본론 장면 (앞 issue들 -> brief 환기 -> 마지막 issue Big Payoff)
+    # 2) 본론 장면 (루틴 파괴 4종 전개 + SFX + 퀴즈 1.5s + 반전 BGM 무음 드롭 + 풀스크린 임팩트 컷)
     total_scenes = len(pkg["long_scenes"])
     for idx, sc in enumerate(pkg["long_scenes"], start=1):
         print(f"[롱폼 장면 {idx}/{total_scenes}] {sc['role']} / {sc['category']} - 카드 {len(sc['cards'])}장")
         prefix = os.path.join(OUTPUT_DIR, f"long_{DATE_TAG}_{idx}")
-        fast_wav, sub_chunks, sub_durs, audio_dur = synthesize_scene_audio_and_subs(sc, prefix, max_chars=16)
+        fast_wav, sub_chunks, sub_durs, audio_dur, punch_meta = synthesize_scene_audio_and_subs(sc, prefix, max_chars=16)
 
         CURRENT_PHOTO = (
             find_videos(sc["photo_query"], prefix, sc["category"])
@@ -3020,35 +3344,53 @@ def main():
 
         is_payoff = (idx == total_scenes and sc["role"] == "issue")
         label = "한눈에 정리" if sc["role"] == "brief" else f"{idx} · {sc['category']}"
-        frame_paths = render_scene_frames(
+        if punch_meta:
+            punch_meta["badge"] = punch_badges[badge_no % len(punch_badges)]
+        frame_paths, sfx_events = render_scene_frames(
             mode="long",
             scene_label=label,
             category=sc["category"],
             title=sc["subtitle"],
             cards=sc["cards"],
             sub_chunks=sub_chunks,
+            sub_durs=sub_durs,
             out_prefix=prefix,
             highlight_words=sc["highlight_words"],
             warn_words=sc["warn_words"],
             terms=find_terms(sub_chunks, used_terms),
             accent_rgb=ACCENT_ORANGE if is_payoff else (72, 104, 108),
             is_final_payoff=is_payoff,
+            punch_meta=punch_meta,
         )
+        mix_sfx_into_wav(fast_wav, sfx_events)
         scene_mp4 = f"{prefix}.mp4"
-        render_scene_mp4(frame_paths, sub_durs, audio_dur, fast_wav, scene_mp4, f"{prefix}_concat.txt",
-                         bg_videos=(CURRENT_PHOTO or {}).get("videos"))
+        scene_actual = render_scene_mp4(
+            frame_paths, sub_durs, audio_dur, fast_wav, scene_mp4, f"{prefix}_concat.txt",
+            bg_videos=(CURRENT_PHOTO or {}).get("videos"),
+            clip_seconds=CLIP_SECONDS,
+        )
+        if punch_meta:
+            badge_no += 1
+            long_mute_ranges.append((
+                total_long_sec + punch_meta["mute_start"],
+                total_long_sec + punch_meta["mute_end"],
+            ))
         long_mp4_parts.append(scene_mp4)
-        total_long_sec += audio_dur
+        total_long_sec += scene_actual
 
     long_raw_mp4 = os.path.join(OUTPUT_DIR, f"long_raw_{DATE_TAG}.mp4")
     concat_mp4_files(long_mp4_parts, long_raw_mp4, os.path.join(OUTPUT_DIR, "long_scenes_list.txt"))
-    long_final_mp4 = mix_bgm_into_video(long_raw_mp4, os.path.join(OUTPUT_DIR, f"long_final_{DATE_TAG}.mp4"), bgm_path)
+    long_final_mp4 = mix_bgm_into_video(
+        long_raw_mp4, os.path.join(OUTPUT_DIR, f"long_final_{DATE_TAG}.mp4"), bgm_path, mute_ranges=long_mute_ranges
+    )
 
-    # 3) 15~20초 초압축 쇼츠
+    # 3) 15~20초 초압축 쇼츠 (3초 템포 + SFX + 반전 무음 드롭 & 임팩트 컷)
     sh = pkg["shorts"]
     print(f"[쇼츠 생성] {sh['category']} - 카드 {len(sh['cards'])}장")
     sh_prefix = os.path.join(OUTPUT_DIR, f"shorts_{DATE_TAG}")
-    sh_wav, sh_subs, sh_durs, sh_dur = synthesize_scene_audio_and_subs(sh, sh_prefix, max_chars=12)
+    sh_wav, sh_subs, sh_durs, sh_dur, sh_punch = synthesize_scene_audio_and_subs(sh, sh_prefix, max_chars=12)
+    if sh_punch:
+        sh_punch["badge"] = punch_badges[badge_no % len(punch_badges)]
 
     CURRENT_PHOTO = (
         find_videos(sh["photo_query"], sh_prefix, "쇼츠", portrait=True)
@@ -3059,13 +3401,14 @@ def main():
 
     theme_keys = list(THUMB_THEMES.keys())
     sh_theme = theme_keys[(theme_keys.index(pkg["thumbnail_theme"]) + 1) % len(theme_keys)]
-    sh_frames = render_scene_frames(
+    sh_frames, sh_sfx = render_scene_frames(
         mode="shorts",
         scene_label=sh["category"],
         category=sh["category"],
         title=sh["hook_text"],
         cards=sh["cards"],
         sub_chunks=sh_subs,
+        sub_durs=sh_durs,
         out_prefix=sh_prefix,
         highlight_words=sh["highlight_words"],
         warn_words=sh["warn_words"],
@@ -3073,10 +3416,19 @@ def main():
         accent_rgb=THUMB_THEMES[sh_theme]["badge"],
         tint_rgb=THUMB_THEMES[sh_theme]["tint"],
         is_final_payoff=True,
+        punch_meta=sh_punch,
     )
+    mix_sfx_into_wav(sh_wav, sh_sfx)
     sh_raw_mp4 = os.path.join(OUTPUT_DIR, f"shorts_raw_{DATE_TAG}.mp4")
-    render_scene_mp4(sh_frames, sh_durs, sh_dur, sh_wav, sh_raw_mp4, f"{sh_prefix}_concat.txt", bg_videos=sh_videos)
-    sh_final_mp4 = mix_bgm_into_video(sh_raw_mp4, os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4"), bgm_path)
+    render_scene_mp4(
+        sh_frames, sh_durs, sh_dur, sh_wav, sh_raw_mp4, f"{sh_prefix}_concat.txt",
+        bg_videos=sh_videos,
+        clip_seconds=SHORTS_CLIP_SECONDS,
+    )
+    sh_mutes = [(sh_punch["mute_start"], sh_punch["mute_end"])] if sh_punch else None
+    sh_final_mp4 = mix_bgm_into_video(
+        sh_raw_mp4, os.path.join(OUTPUT_DIR, f"shorts_final_{DATE_TAG}.mp4"), bgm_path, mute_ranges=sh_mutes
+    )
 
     long_final_mp4 = normalize_loudness(long_final_mp4, os.path.join(OUTPUT_DIR, f"long_loud_{DATE_TAG}.mp4"))
     sh_final_mp4 = normalize_loudness(sh_final_mp4, os.path.join(OUTPUT_DIR, f"shorts_loud_{DATE_TAG}.mp4"))
@@ -3093,7 +3445,7 @@ def main():
     long_description = build_long_description(pkg, credits)
     notice = "\n\n※ 정보 제공 및 교육 목적이며 투자 권유가 아닙니다. 투자 판단과 책임은 본인에게 있습니다."
     sh_description = (
-        f"어른도 아이 눈높이로 이해하는 15초 경제 이야기 [{CHANNEL_NAME}]입니다.\n"
+        f"어른은 피식 웃으며 이해하고, 아이에게 그대로 설명해 주는 15초 경제 이야기 [{CHANNEL_NAME}]입니다.\n"
         f"{sh['description']}\n\n"
         f"#어린이경제 #초등경제 #쉬운경제 #경제기초 #{CHANNEL_NAME} #Shorts"
         + notice
@@ -3130,7 +3482,7 @@ def main():
 
     long_mm, long_ss = divmod(int(total_long_sec), 60)
     msg_parts = [
-        f"<b>[{html.escape(TODAY_STR)}] {CHANNEL_NAME} 실행 결과 (단일 화자 {AUDIO_SPEED}배속)</b>",
+        f"<b>[{html.escape(TODAY_STR)}] {CHANNEL_NAME} 실행 결과 (7차 · SFX · 퀴즈 1.5s · 무음 드롭 {len(long_mute_ranges)}회)</b>",
         f"훅 길이: {hook_dur:.1f}초 | 롱폼: {long_mm}분 {long_ss:02d}초 | 쇼츠: {int(sh_dur)}초",
         "",
     ]
@@ -3193,7 +3545,7 @@ def main():
     for idx_c, cand in enumerate(thumb_candidates):
         tag = "현재 유튜브 적용됨" if idx_c == 0 else "교체·A/B 테스트용"
         send_telegram_photo(cand["path"], caption=f"{cand['caption']} ({tag})")
-    send_telegram_document(script_txt, caption=f"{TODAY_STR} {CHANNEL_NAME} 대본 ({AUDIO_SPEED}배속)")
+    send_telegram_document(script_txt, caption=f"{TODAY_STR} {CHANNEL_NAME} 7차 대본 (SFX · 퀴즈 1.5s · 무음 드롭)")
     print("=== 전체 파이프라인 완료 ===")
 
 
